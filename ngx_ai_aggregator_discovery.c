@@ -38,7 +38,7 @@ typedef struct {
 
 /* 收集模型名并写入临时 buffer。 */
 typedef struct {
-    u_char    *data;       /* 名字池 */
+    u_char    *data;       /* 名字池(2字节len+name紧密排列) */
     size_t     cap;        /* 容量 */
     size_t     len;        /* 已用长度 */
     ngx_uint_t count;      /* 名字数量 */
@@ -407,7 +407,7 @@ ngx_ai_discovery_start(ngx_ai_discovery_t *st)
     }
 }
 
-
+//DNS请求回调
 static void
 ngx_ai_discovery_resolve_handler(ngx_resolver_ctx_t *ctx)
 {
@@ -547,7 +547,7 @@ ngx_ai_discovery_ssl_start(ngx_ai_discovery_t *st)
     return NGX_OK;
 }
 
-
+//主机名校验
 static ngx_int_t
 ngx_ai_discovery_ssl_verify_host(ngx_ai_discovery_t *st)
 {
@@ -927,7 +927,7 @@ ngx_ai_discovery_build_request(ngx_ai_discovery_t *st)
     return NGX_OK;
 }
 
-
+//检查是否包含needle
 static ngx_int_t
 ngx_ai_disc_contains_ci(const u_char *s, size_t len, const char *needle)
 {
@@ -948,7 +948,7 @@ ngx_ai_disc_contains_ci(const u_char *s, size_t len, const char *needle)
     return 0;
 }
 
-
+//解析响应头
 static ngx_int_t
 ngx_ai_discovery_parse_headers(ngx_ai_discovery_t *st)
 {
@@ -1051,7 +1051,7 @@ typedef struct {
     size_t  pos;
 } ngx_ai_disc_json_t;
 
-
+//跳过ngx_ai_disc_json_t.pos前的空白字符
 static void
 ngx_ai_disc_skip_ws(ngx_ai_disc_json_t *j)
 {
@@ -1064,7 +1064,7 @@ ngx_ai_disc_skip_ws(ngx_ai_disc_json_t *j)
     }
 }
 
-
+//解析json里的字符串值
 static ngx_int_t
 ngx_ai_disc_parse_string(ngx_ai_disc_json_t *j, ngx_str_t *out)
 {
@@ -1099,17 +1099,13 @@ ngx_ai_disc_parse_string(ngx_ai_disc_json_t *j, ngx_str_t *out)
     return NGX_ERROR;
 }
 
-
+//跳过json的值
 static ngx_int_t
-ngx_ai_disc_skip_value(ngx_ai_disc_json_t *j, ngx_uint_t depth)
+ngx_ai_disc_skip_value(ngx_ai_disc_json_t *j)
 {
     u_char     c;
     ngx_uint_t level;
     ngx_str_t  tmp;
-
-    if (depth > 64) {
-        return NGX_ERROR;
-    }
 
     ngx_ai_disc_skip_ws(j);
 
@@ -1208,7 +1204,7 @@ ngx_ai_disc_skip_value(ngx_ai_disc_json_t *j, ngx_uint_t depth)
 static ngx_int_t ngx_ai_disc_glob(const u_char *pat, size_t plen,
     const u_char *s, size_t slen);
 
-
+//往models添加的模型名
 static ngx_int_t
 ngx_ai_discovery_add_model(ngx_ai_disc_models_t *models, ngx_str_t *name)
 {
@@ -1235,7 +1231,7 @@ ngx_ai_discovery_add_model(ngx_ai_disc_models_t *models, ngx_str_t *name)
     /* 去重 */
     off = 0;
     while (off + 2 <= models->len) {
-        size_t n = ((size_t) models->data[off] << 8) | models->data[off + 1];
+        size_t n = ((size_t) models->data[off] << 8) | models->data[off + 1];//长度,大端
         off += 2;
 
         if (n > models->len - off) {
@@ -1309,13 +1305,13 @@ ngx_ai_disc_skip_object_rest(ngx_ai_disc_json_t *j)
         j->pos++;
         ngx_ai_disc_skip_ws(j);
 
-        if (ngx_ai_disc_skip_value(j, 0) != NGX_OK) {
+        if (ngx_ai_disc_skip_value(j) != NGX_OK) {
             return NGX_ERROR;
         }
     }
 }
 
-
+//解析名字到models
 static ngx_int_t
 ngx_ai_disc_walk(ngx_ai_disc_json_t *j, ngx_ai_disc_seg_t *segs,
     ngx_uint_t nseg, ngx_uint_t idx, ngx_ai_disc_models_t *models)
@@ -1365,6 +1361,7 @@ ngx_ai_disc_walk(ngx_ai_disc_json_t *j, ngx_ai_disc_seg_t *segs,
         if (key.len == segs[idx].name.len
             && ngx_strncmp(key.data, segs[idx].name.data, key.len) == 0)
         {
+            //{}
             if (!segs[idx].array) {
                 rc = ngx_ai_disc_walk(j, segs, nseg, idx + 1, models);
                 if (rc != NGX_OK) {
@@ -1374,6 +1371,7 @@ ngx_ai_disc_walk(ngx_ai_disc_json_t *j, ngx_ai_disc_seg_t *segs,
                 return ngx_ai_disc_skip_object_rest(j);
             }
 
+            //[]
             if (j->pos >= j->len || j->data[j->pos] != '[') {
                 return NGX_ERROR;
             }
@@ -1410,7 +1408,7 @@ ngx_ai_disc_walk(ngx_ai_disc_json_t *j, ngx_ai_disc_seg_t *segs,
             }
         }
 
-        if (ngx_ai_disc_skip_value(j, 0) != NGX_OK) {
+        if (ngx_ai_disc_skip_value(j) != NGX_OK) {
             return NGX_ERROR;
         }
 
@@ -1432,7 +1430,7 @@ ngx_ai_disc_walk(ngx_ai_disc_json_t *j, ngx_ai_disc_seg_t *segs,
     }
 }
 
-
+//解析models_json_path
 static ngx_int_t
 ngx_ai_discovery_parse_path(ngx_str_t *path, ngx_ai_disc_seg_t *segs,
     ngx_uint_t *nseg)
@@ -1487,7 +1485,7 @@ ngx_ai_discovery_parse_path(ngx_str_t *path, ngx_ai_disc_seg_t *segs,
     return NGX_OK;
 }
 
-
+//从响应提取模型名
 static ngx_int_t
 ngx_ai_discovery_parse_models(ngx_ai_discovery_t *st,
     ngx_ai_disc_models_t *models)
@@ -1511,8 +1509,7 @@ ngx_ai_discovery_parse_models(ngx_ai_discovery_t *st,
 }
 
 
-/* ---- 发布 ---- */
-
+//拉取成功
 static void
 ngx_ai_discovery_succeeded(ngx_ai_discovery_t *st)
 {
@@ -1640,8 +1637,7 @@ ngx_ai_discovery_close(ngx_ai_discovery_t *st)
 }
 
 
-/* ---- glob ---- */
-
+//检查s是否匹配pat,支持 ? 和 * 两种通配符
 static ngx_int_t
 ngx_ai_disc_glob(const u_char *pat, size_t plen, const u_char *s, size_t slen)
 {
