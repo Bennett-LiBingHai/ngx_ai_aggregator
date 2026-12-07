@@ -1,0 +1,1258 @@
+#!/usr/bin/env python3
+"""
+Integration test harness for ngx_ai_aggregator_module.
+
+Only the Python standard library is used.
+
+Default run (skeleton):
+    python3 tests/run_tests.py --nginx /path/to/objs/nginx
+
+Enable feature groups as milestones land:
+    --features upstream              non-stream passthrough (M0)
+    --features upstream,auth         + header stripping / key injection
+    --features upstream,routing      + alias routing / unknown model
+    --features upstream,models       + /v1/models
+    --features upstream,stream       + SSE
+
+If the given nginx binary does not have the module compiled in, pass a
+dynamic module instead:
+    python3 tests/run_tests.py --nginx /path/to/nginx \
+        --module-so /path/to/ngx_ai_aggregator_module.so
+"""
+
+import argparse
+import http.client
+import json
+from datetime import datetime, timedelta, timezone
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import mock_upstream  # noqa: E402
+
+
+NGINX_BIN = None
+MODULE_SO = None
+WORKDIR = None
+FEATURES = set()
+KEEP = False
+
+MOCK = None
+BAD_MOCK = None
+TLS_MOCK = None
+NGINX_PORT = None
+NGINX_PROC = None
+UPSTREAM_READY = False
+TLS_READY = False
+NGINX_HAS_SSL = False
+TLS_PORT = None
+TLS_CA = None
+TLS_OTHER_CA = None
+
+
+# --------------------------------------------------------------------- utils
+
+def _load_module_line():
+    return "load_module %s;\n" % MODULE_SO if MODULE_SO else ""
+
+
+def free_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+def tail_log(path, lines=40):
+    try:
+        text = Path(path).read_text(errors="replace")
+    except OSError:
+        return "<no log>"
+    return "\n".join(text.splitlines()[-lines:])
+
+
+def http_request(method, path, body=None, headers=None, timeout=10):
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode() if isinstance(body, (dict, list)) else body
+
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+
+    conn = http.client.HTTPConnection("127.0.0.1", NGINX_PORT, timeout=timeout)
+    try:
+        conn.request(method, path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, dict(resp.getheaders()), raw
+    finally:
+        conn.close()
+
+
+def open_stream(path, body, headers=None, timeout=30):
+    data = json.dumps(body).encode()
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+
+    conn = http.client.HTTPConnection("127.0.0.1", NGINX_PORT, timeout=timeout)
+    conn.request("POST", path, body=data, headers=hdrs)
+    resp = conn.getresponse()
+    return conn, resp
+
+
+def mock_requests():
+    return MOCK.state.snapshot()
+
+
+def reset_mock():
+    with MOCK.state.lock:
+        MOCK.state.requests.clear()
+
+
+def _mock_header(obj, name):
+    headers = obj.get("_mock", {}).get("headers", {})
+    for key, value in headers.items():
+        if key.lower() == name.lower():
+            return value
+    return None
+
+
+def header_value(headers, name):
+    """大小写不敏感地取响应头。"""
+    for key, value in headers.items():
+        if key.lower() == name.lower():
+            return value
+    return None
+
+
+def nginx_has_ssl():
+    """检查 nginx 是否带 --with-http_ssl_module。"""
+    try:
+        proc = subprocess.run([NGINX_BIN, "-V"], capture_output=True,
+                              text=True, timeout=10)
+    except Exception:
+        return False
+
+    text = (proc.stdout or "") + (proc.stderr or "")
+    return "--with-http_ssl_module" in text
+
+
+def _openssl(args):
+    subprocess.run(["openssl"] + args, check=True, capture_output=True,
+                   text=True, timeout=30)
+
+
+def _make_tls_certs():
+    """
+    生成测试用 CA、server 证书和一个不相关的 CA。
+
+    用 openssl ca 而不是 req -x509，是为了把 notBefore 放到一天前；
+    WSL2 时钟偶尔回跳时，req -x509 的 notBefore=now 会让紧随其后的
+    TLS 握手报 CERT_NOT_YET_VALID。
+    """
+    ca_key = Path(WORKDIR) / "ca.key"
+    ca_crt = Path(WORKDIR) / "ca.crt"
+    ca_csr = Path(WORKDIR) / "ca.csr"
+    srv_key = Path(WORKDIR) / "server.key"
+    srv_csr = Path(WORKDIR) / "server.csr"
+    srv_crt = Path(WORKDIR) / "server.crt"
+    other_key = Path(WORKDIR) / "other_ca.key"
+    other_crt = Path(WORKDIR) / "other_ca.crt"
+
+    ca_db = Path(WORKDIR) / "ca_db"
+    (ca_db / "newcerts").mkdir(parents=True, exist_ok=True)
+    (ca_db / "index.txt").write_text("")
+    (ca_db / "serial").write_text("1000\n")
+
+    now = datetime.now(timezone.utc)
+    start = (now - timedelta(days=1)).strftime("%y%m%d%H%M%SZ")
+    end = (now + timedelta(days=2)).strftime("%y%m%d%H%M%SZ")
+
+    ca_conf = Path(WORKDIR) / "ca.conf"
+    ca_conf.write_text(f"""
+[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+dir = {WORKDIR}
+database = $dir/ca_db/index.txt
+new_certs_dir = $dir/ca_db/newcerts
+serial = $dir/ca_db/serial
+default_md = sha256
+policy = policy_any
+
+[ policy_any ]
+commonName = optional
+organizationName = optional
+
+[ v3_ca ]
+basicConstraints = critical,CA:true
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+
+[ server_ext ]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1
+""")
+
+    _openssl(["req", "-newkey", "rsa:2048", "-nodes",
+              "-keyout", str(ca_key), "-out", str(ca_csr),
+              "-subj", "/CN=AI Test CA"])
+
+    _openssl(["ca", "-selfsign", "-batch", "-notext",
+              "-config", str(ca_conf), "-keyfile", str(ca_key),
+              "-in", str(ca_csr), "-out", str(ca_crt),
+              "-startdate", start, "-enddate", end,
+              "-extensions", "v3_ca"])
+
+    _openssl(["req", "-newkey", "rsa:2048", "-nodes",
+              "-keyout", str(srv_key), "-out", str(srv_csr),
+              "-subj", "/CN=localhost"])
+
+    _openssl(["ca", "-batch", "-notext", "-config", str(ca_conf),
+              "-cert", str(ca_crt), "-keyfile", str(ca_key),
+              "-in", str(srv_csr), "-out", str(srv_crt),
+              "-startdate", start, "-enddate", end,
+              "-extensions", "server_ext"])
+
+    # 只用于“错误 CA”测试，不需要被信任
+    _openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes",
+              "-keyout", str(other_key), "-out", str(other_crt),
+              "-days", "2", "-subj", "/CN=Other CA"])
+
+    return str(srv_crt), str(srv_key), str(ca_crt), str(other_crt)
+
+
+def _main_config(mock_port, bad_port, nginx_port):
+    tls_upstreams = ""
+    tls_locations = ""
+
+    if TLS_READY:
+        tls_upstreams = f"""
+    ai_upstream tls_mock {{
+        addr            https://127.0.0.1:{TLS_PORT};
+        format          openai;
+        key_ref         mock_key;
+        ssl_verify      on;
+        ssl_ca_file     {TLS_CA};
+        ssl_server_name localhost;
+        models          gpt-4o;
+
+        models_discovery on;
+        models_path      /v1/models;
+        models_json_path 'data[].id';
+    }}
+
+    ai_upstream tls_noverify {{
+        addr            https://127.0.0.1:{TLS_PORT};
+        format          openai;
+        key_ref         mock_key;
+        ssl_verify      off;
+        ssl_ca_file     {TLS_CA};
+        ssl_server_name localhost;
+        models          gpt-4o;
+    }}
+
+    ai_upstream tls_badca {{
+        addr            https://127.0.0.1:{TLS_PORT};
+        format          openai;
+        key_ref         mock_key;
+        ssl_verify      on;
+        ssl_ca_file     {TLS_OTHER_CA};
+        ssl_server_name localhost;
+        models          gpt-4o;
+    }}
+
+    ai_upstream tls_badsni {{
+        addr            https://127.0.0.1:{TLS_PORT};
+        format          openai;
+        key_ref         mock_key;
+        ssl_verify      on;
+        ssl_ca_file     {TLS_CA};
+        ssl_server_name wrong.example;
+        models          gpt-4o;
+    }}
+"""
+
+        tls_locations = """
+        location /tls/ {
+            ai_aggregator           on;
+            ai_aggregator_prefix    /tls/v1/;
+            ai_aggregator_upstreams tls_mock;
+        }
+
+        location /tls-noverify/ {
+            ai_aggregator           on;
+            ai_aggregator_prefix    /tls-noverify/v1/;
+            ai_aggregator_upstreams tls_noverify;
+        }
+
+        location /tls-badca/ {
+            ai_aggregator           on;
+            ai_aggregator_prefix    /tls-badca/v1/;
+            ai_aggregator_upstreams tls_badca;
+        }
+
+        location /tls-badsni/ {
+            ai_aggregator           on;
+            ai_aggregator_prefix    /tls-badsni/v1/;
+            ai_aggregator_upstreams tls_badsni;
+        }
+"""
+
+    return _load_module_line() + f"""daemon off;
+worker_processes 1;
+error_log {WORKDIR}/error.log notice;
+pid {WORKDIR}/nginx.pid;
+
+events {{
+    worker_connections 128;
+}}
+
+http {{
+    access_log {WORKDIR}/access.log;
+
+    client_body_temp_path {WORKDIR}/client_body_temp;
+    proxy_temp_path       {WORKDIR}/proxy_temp;
+    fastcgi_temp_path     {WORKDIR}/fastcgi_temp;
+    uwsgi_temp_path       {WORKDIR}/uwsgi_temp;
+    scgi_temp_path        {WORKDIR}/scgi_temp;
+
+    ai_key_file             {WORKDIR}/ai_keys.conf;
+    ai_request_max_json     8m;
+    ai_upstream_max_fails   2;
+    ai_upstream_fail_timeout 10s;
+
+    ai_models_cache_zone     ai_models 1m;
+
+    ai_upstream mock {{
+        addr    http://127.0.0.1:{mock_port};
+        format  openai;
+        key_ref mock_key;
+        weight  2;
+        models  gpt-4o gpt-4o-mini gpt-4o-alias=gpt-4o
+                short-alias=gpt-4o-2024-08-06;
+
+        models_discovery on;
+        models_path      /v1/models;
+        models_json_path 'data[].id';
+    }}
+
+    ai_upstream mock_b {{
+        addr    http://127.0.0.1:{mock_port};
+        format  openai;
+        key_ref mock_key;
+        weight  1;
+        models  gpt-4o;
+    }}
+
+    ai_upstream bad_mock {{
+        addr    http://127.0.0.1:{bad_port};
+        format  openai;
+        key_ref mock_key;
+        weight  1;
+        models  gpt-4o;
+    }}
+{tls_upstreams}
+    server {{
+        listen 127.0.0.1:{nginx_port};
+
+        location /ai/ {{
+            ai_aggregator           on;
+            ai_aggregator_prefix    /ai/v1/;
+            ai_aggregator_upstreams mock mock_b;
+            client_max_body_size    8m;
+        }}
+
+        location /eject/ {{
+            ai_aggregator           on;
+            ai_aggregator_prefix    /eject/v1/;
+            ai_aggregator_upstreams mock bad_mock;
+            client_max_body_size    8m;
+        }}
+{tls_locations}
+        location = /health {{
+            ai_aggregator           on;
+            ai_aggregator_api       off;
+            ai_aggregator_health    on;
+            ai_aggregator_upstreams mock;
+        }}
+
+        location = /healthz {{
+            ai_aggregator           on;
+            ai_aggregator_api       off;
+            ai_aggregator_health    on;
+            ai_aggregator_upstreams mock;
+        }}
+
+        location = /metrics {{
+            ai_aggregator           on;
+            ai_aggregator_api       off;
+            ai_aggregator_health    off;
+            ai_aggregator_metrics   on;
+            ai_aggregator_upstreams mock;
+        }}
+
+        location /admin/ {{
+            ai_aggregator           on;
+            ai_aggregator_api       off;
+            ai_aggregator_health    off;
+            ai_aggregator_admin     on;
+            ai_aggregator_upstreams mock;
+        }}
+    }}
+}}
+"""
+
+
+def _bad_config(body):
+    return _load_module_line() + f"""daemon off;
+worker_processes 1;
+error_log stderr notice;
+pid {WORKDIR}/bad.pid;
+
+events {{
+    worker_connections 32;
+}}
+
+http {{
+    ai_key_file {WORKDIR}/ai_keys.conf;
+
+{body}
+}}
+"""
+
+
+def run_nginx_test(name, config_text):
+    path = Path(WORKDIR) / ("check-%s.conf" % name)
+    path.write_text(config_text)
+    return subprocess.run(
+        [NGINX_BIN, "-t", "-p", str(WORKDIR) + "/", "-c", str(path)],
+        capture_output=True, text=True, timeout=30,
+    )
+
+
+def _wait_ready(timeout=10):
+    deadline = time.monotonic() + timeout
+    last = None
+
+    while time.monotonic() < deadline:
+        if NGINX_PROC.poll() is not None:
+            out = NGINX_PROC.stdout.read() if NGINX_PROC.stdout else ""
+            raise RuntimeError(
+                "nginx exited with %s\nstdout/stderr:\n%s\nerror.log:\n%s"
+                % (NGINX_PROC.returncode, out, tail_log(Path(WORKDIR) / "error.log"))
+            )
+
+        try:
+            status, _, _ = http_request("GET", "/health", timeout=1)
+            if status == 200:
+                return
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+
+        time.sleep(0.1)
+
+    raise RuntimeError(
+        "nginx did not become ready: %r\nerror.log:\n%s"
+        % (last, tail_log(Path(WORKDIR) / "error.log"))
+    )
+
+
+def _probe_upstream():
+    try:
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            timeout=10,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+    if status == 200:
+        return True
+
+    try:
+        code = json.loads(raw).get("error", {}).get("code")
+    except Exception:  # noqa: BLE001
+        code = None
+
+    return status != 501 and code not in ("not_implemented", "not_found")
+
+
+def default_nginx():
+    candidates = [
+        os.environ.get("NGINX_BIN"),
+        "/tmp/nginx-ai-build/objs/nginx",
+        str(HERE.parents[2] / "objs" / "nginx"),
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise SystemExit("nginx binary not found; pass --nginx or set NGINX_BIN")
+
+
+# ------------------------------------------------------------------- fixtures
+
+def setUpModule():
+    global MOCK, BAD_MOCK, TLS_MOCK, NGINX_PORT, NGINX_PROC
+    global UPSTREAM_READY, TLS_READY, NGINX_HAS_SSL, TLS_PORT, TLS_CA, TLS_OTHER_CA
+
+    if not NGINX_BIN or not Path(NGINX_BIN).is_file():
+        raise RuntimeError("nginx binary not found: %r" % NGINX_BIN)
+
+    NGINX_HAS_SSL = nginx_has_ssl()
+
+    key_file = Path(WORKDIR) / "ai_keys.conf"
+    key_file.write_text("mock_key test-upstream-secret\n")
+    key_file.chmod(0o600)
+
+    MOCK = mock_upstream.start_mock()
+    mock_port = MOCK.server_address[1]
+
+    # 固定返回 503 的 mock，用于被动摘除测试
+    BAD_MOCK = mock_upstream.start_mock(default_mode="fail")
+    bad_port = BAD_MOCK.server_address[1]
+
+    # TLS mock 只在 SSL 构建 + --features tls 时启动
+    if "tls" in FEATURES:
+        if NGINX_HAS_SSL and shutil.which("openssl"):
+            srv_crt, srv_key, TLS_CA, TLS_OTHER_CA = _make_tls_certs()
+            TLS_MOCK = mock_upstream.start_tls_mock("127.0.0.1", srv_crt, srv_key)
+            TLS_PORT = TLS_MOCK.server_address[1]
+            TLS_READY = True
+        else:
+            TLS_READY = False
+
+    NGINX_PORT = free_port()
+
+    config = Path(WORKDIR) / "nginx.conf"
+    config.write_text(_main_config(mock_port, bad_port, NGINX_PORT))
+
+    check = run_nginx_test("main", config.read_text())
+    if check.returncode != 0:
+        raise RuntimeError(
+            "nginx -t failed\n%s\n%s"
+            % (check.stdout or "", check.stderr or "")
+        )
+
+    NGINX_PROC = subprocess.Popen(
+        [NGINX_BIN, "-p", str(WORKDIR) + "/", "-c", str(config)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+    _wait_ready()
+    UPSTREAM_READY = _probe_upstream()
+
+    print(
+        "\nharness: nginx=%s ssl=%s mock=127.0.0.1:%d bad_mock=127.0.0.1:%d "
+        "features=%s upstream_ready=%s tls_ready=%s"
+        % (NGINX_BIN, NGINX_HAS_SSL, mock_port, bad_port,
+           ",".join(sorted(FEATURES)) or "-", UPSTREAM_READY, TLS_READY),
+        flush=True,
+    )
+
+
+def tearDownModule():
+    global NGINX_PROC, MOCK, BAD_MOCK, TLS_MOCK
+
+    if NGINX_PROC is not None and NGINX_PROC.poll() is None:
+        NGINX_PROC.terminate()
+        try:
+            NGINX_PROC.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            NGINX_PROC.kill()
+            NGINX_PROC.wait(timeout=5)
+
+    if MOCK is not None:
+        MOCK.shutdown()
+        MOCK.server_close()
+
+    if BAD_MOCK is not None:
+        BAD_MOCK.shutdown()
+        BAD_MOCK.server_close()
+
+    if TLS_MOCK is not None:
+        TLS_MOCK.shutdown()
+        TLS_MOCK.server_close()
+
+
+# --------------------------------------------------------------------- tests
+
+class FeatureTest(unittest.TestCase):
+    feature = None
+
+    def setUp(self):
+        if self.feature and self.feature not in FEATURES:
+            self.skipTest("enable with --features %s" % self.feature)
+        if self.feature and not UPSTREAM_READY:
+            self.skipTest("upstream passthrough not ready")
+        if self.feature == "tls" and not TLS_READY:
+            self.skipTest("TLS mock/build not ready")
+
+
+class ConfigValidationTests(unittest.TestCase):
+    valid_provider = (
+        "ai_upstream p { addr http://127.0.0.1:1; format openai; }"
+    )
+    server = (
+        "server { listen 127.0.0.1:18081; "
+        "location / { ai_aggregator on; ai_aggregator_upstreams p; } }"
+    )
+
+    def assert_bad(self, name, body, needle):
+        result = run_nginx_test(name, _bad_config(body))
+        output = (result.stdout or "") + (result.stderr or "")
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn(needle, output, output)
+
+    def test_unknown_provider(self):
+        self.assert_bad(
+            "unknown-provider",
+            self.valid_provider + (
+                "server { listen 127.0.0.1:18081; "
+                "location / { ai_aggregator on; "
+                "ai_aggregator_upstreams nope; } }"
+            ),
+            'unknown ai_upstream "nope"',
+        )
+
+    def test_api_requires_upstreams(self):
+        self.assert_bad(
+            "api-no-upstreams",
+            self.valid_provider + (
+                "server { listen 127.0.0.1:18081; "
+                "location / { ai_aggregator on; } }"
+            ),
+            "ai_aggregator_upstreams is empty",
+        )
+
+    def test_key_and_key_ref(self):
+        self.assert_bad(
+            "key-and-key-ref",
+            "ai_upstream p { addr http://127.0.0.1:1; format openai; "
+            "key a; key_ref b; }" + self.server,
+            "key and key_ref are mutually exclusive",
+        )
+
+    def test_invalid_format(self):
+        self.assert_bad(
+            "invalid-format",
+            "ai_upstream p { addr http://127.0.0.1:1; format anthropic; }"
+            + self.server,
+            'invalid value "anthropic"',
+        )
+
+    def test_nested_location(self):
+        self.assert_bad(
+            "nested-location",
+            self.valid_provider + (
+                "server { listen 127.0.0.1:18081; "
+                "location / { ai_aggregator on; "
+                "ai_aggregator_upstreams p; location /x { } } }"
+            ),
+            "leaf location",
+        )
+
+    def test_duplicate_provider(self):
+        self.assert_bad(
+            "duplicate-provider",
+            "ai_upstream p { addr http://127.0.0.1:1; format openai; }"
+            "ai_upstream p { addr http://127.0.0.1:2; format openai; }"
+            + self.server,
+            'duplicate ai_upstream "p"',
+        )
+
+    def test_discovery_requires_zone(self):
+        self.assert_bad(
+            "discovery-no-zone",
+            "ai_models_discovery on;"
+            "ai_upstream p { addr http://127.0.0.1:1; format openai; "
+            "models_discovery on; }" + self.server,
+            "ai_models_cache_zone",
+        )
+
+    def test_bad_prefix(self):
+        self.assert_bad(
+            "bad-prefix",
+            self.valid_provider + (
+                "server { listen 127.0.0.1:18081; location / { "
+                "ai_aggregator on; ai_aggregator_prefix /v1; "
+                "ai_aggregator_upstreams p; } }"
+            ),
+            "ai_aggregator_prefix must start and end",
+        )
+
+    def test_bad_weight(self):
+        self.assert_bad(
+            "bad-weight",
+            "ai_upstream p { addr http://127.0.0.1:1; format openai; "
+            "weight 0; }" + self.server,
+            "weight must be in 1..10000",
+        )
+
+    def test_bad_max_fails(self):
+        self.assert_bad(
+            "bad-max-fails",
+            "ai_upstream_max_fails 0;" + self.valid_provider + self.server,
+            "ai_upstream_max_fails must be >= 1",
+        )
+
+    def test_https_requires_ssl_build(self):
+        if NGINX_HAS_SSL:
+            self.skipTest("nginx built with --with-http_ssl_module")
+
+        self.assert_bad(
+            "https-no-ssl",
+            "ai_upstream p { addr https://127.0.0.1:443; format openai; }"
+            + self.server,
+            "requires nginx built with --with-http_ssl_module",
+        )
+
+    def test_bad_base_path(self):
+        self.assert_bad(
+            "bad-base-path",
+            "ai_upstream p { addr http://127.0.0.1:1; format openai; "
+            "base_path v1/; }" + self.server,
+            "base_path must start and end",
+        )
+
+
+class KeyFileValidationTests(unittest.TestCase):
+    """ai_key_file 的配置期校验（不属于运行时 auth 功能）。"""
+
+    def _key_config(self, key_file, key_ref):
+        key_line = "ai_key_file %s;" % key_file if key_file else ""
+        return _load_module_line() + f"""daemon off;
+worker_processes 1;
+error_log stderr notice;
+pid {WORKDIR}/bad.pid;
+events {{
+    worker_connections 32;
+}}
+http {{
+    {key_line}
+    ai_upstream p {{
+        addr http://127.0.0.1:1;
+        format openai;
+        key_ref {key_ref};
+    }}
+    server {{
+        listen 127.0.0.1:18081;
+        location / {{ ai_aggregator on; ai_aggregator_upstreams p; }}
+    }}
+}}
+"""
+
+    def test_key_file_permissions(self):
+        key_file = Path(WORKDIR) / "ai_keys_badperm.conf"
+        key_file.write_text("mock_key test-upstream-secret\n")
+        key_file.chmod(0o644)
+
+        result = run_nginx_test(
+            "key-perms", self._key_config(key_file, "mock_key"))
+        output = (result.stdout or "") + (result.stderr or "")
+
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("permissions must not allow", output, output)
+
+    def test_key_ref_not_found(self):
+        result = run_nginx_test(
+            "key-ref-missing",
+            self._key_config(Path(WORKDIR) / "ai_keys.conf", "no_such_key"))
+        output = (result.stdout or "") + (result.stderr or "")
+
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn('key_ref "no_such_key" not found', output, output)
+
+    def test_key_ref_requires_key_file(self):
+        result = run_nginx_test(
+            "key-ref-no-file", self._key_config(None, "mock_key"))
+        output = (result.stdout or "") + (result.stderr or "")
+
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("ai_key_file is required", output, output)
+
+
+class SkeletonTests(unittest.TestCase):
+    def test_health(self):
+        status, headers, raw = http_request("GET", "/health")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["status"], "ok")
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+
+    def test_healthz(self):
+        status, _, raw = http_request("GET", "/healthz")
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(json.loads(raw)["ready"])
+
+    def test_head_health(self):
+        status, _, raw = http_request("HEAD", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"")
+
+    def test_unknown_path(self):
+        status, _, raw = http_request("GET", "/ai/nope")
+        self.assertEqual(status, 404, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "not_found")
+
+    def test_models_endpoint(self):
+        status, _, raw = http_request("GET", "/ai/v1/models")
+        if status == 501:
+            self.assertEqual(
+                json.loads(raw)["error"]["code"], "not_implemented")
+        else:
+            self.assertEqual(status, 200, raw)
+            self.assertIn("data", json.loads(raw))
+
+    def test_metrics(self):
+        status, headers, _ = http_request("GET", "/metrics")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers.get("Content-Type", "").startswith("text/plain"))
+
+    def test_admin(self):
+        status, _, raw = http_request("GET", "/admin/upstreams")
+        self.assertEqual(status, 200, raw)
+        self.assertIn("status", json.loads(raw))
+
+
+class UpstreamTests(FeatureTest):
+    feature = "upstream"
+
+    def setUp(self):
+        super().setUp()
+        reset_mock()
+
+    def test_basic_passthrough(self):
+        payload = {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions", payload)
+        self.assertEqual(status, 200, raw)
+
+        obj = json.loads(raw)
+        self.assertIn("_mock", obj, raw)
+        forwarded = json.loads(obj["_mock"]["body"])
+        self.assertEqual(forwarded["model"], "gpt-4o")
+        self.assertEqual(len(mock_requests()), 1)
+
+    def test_upstream_status_passthrough(self):
+        for code in (400, 429, 500):
+            with self.subTest(code=code):
+                status, _, raw = http_request(
+                    "POST", "/ai/v1/chat/completions",
+                    {"model": "gpt-4o", "messages": []},
+                    headers={"X-Mock-Status": str(code)},
+                )
+                self.assertEqual(status, code, raw)
+                self.assertEqual(
+                    json.loads(raw)["error"]["code"], "mock_%d" % code)
+
+    def test_non_stream_chunked(self):
+        # 非流式请求，但上游用 Transfer-Encoding: chunked 返回 JSON
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"X-Mock-Mode": "chunked"},
+        )
+        self.assertEqual(status, 200, raw)
+
+        obj = json.loads(raw)
+        self.assertIn("_mock", obj, raw)
+        forwarded = json.loads(obj["_mock"]["body"])
+        self.assertEqual(forwarded["model"], "gpt-4o")
+
+    def test_upstream_delay(self):
+        start = time.monotonic()
+        status, _, _ = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"X-Mock-Delay": "0.3"},
+        )
+        elapsed = time.monotonic() - start
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(elapsed, 0.25)
+
+    def test_upstream_abort(self):
+        try:
+            status, _, raw = http_request(
+                "POST", "/ai/v1/chat/completions",
+                {"model": "gpt-4o", "messages": []},
+                headers={"X-Mock-Mode": "abort"},
+            )
+        except (ConnectionError, OSError, http.client.HTTPException):
+            return
+
+        self.assertIn(status, (502, 504), raw)
+
+
+class AuthTests(FeatureTest):
+    feature = "auth"
+
+    def setUp(self):
+        super().setUp()
+        reset_mock()
+
+    def test_client_auth_is_stripped_and_upstream_key_injected(self):
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"Authorization": "Bearer client-secret"},
+        )
+        self.assertEqual(status, 200, raw)
+
+        obj = json.loads(raw)
+        auth = _mock_header(obj, "authorization")
+        self.assertEqual(auth, "Bearer test-upstream-secret",
+                         "upstream saw Authorization=%r" % (auth,))
+
+        pairs = obj.get("_mock", {}).get("header_list", [])
+        leaked = [pair for pair in pairs if "client-secret" in pair[1]]
+        self.assertEqual(leaked, [], "client credential leaked upstream: %r" % (leaked,))
+
+
+class RoutingTests(FeatureTest):
+    feature = "routing"
+
+    def setUp(self):
+        super().setUp()
+        reset_mock()
+
+    def test_alias_rewrite(self):
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o-alias", "messages": []},
+        )
+        self.assertEqual(status, 200, raw)
+
+        obj = json.loads(raw)
+        forwarded = json.loads(obj["_mock"]["body"])
+        self.assertEqual(forwarded["model"], "gpt-4o")
+
+    def test_alias_rewrite_longer(self):
+        # alias 比 real 短：body 需要变长并重建 Content-Length
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "short-alias", "messages": []},
+        )
+        self.assertEqual(status, 200, raw)
+
+        obj = json.loads(raw)
+        forwarded = json.loads(obj["_mock"]["body"])
+        self.assertEqual(forwarded["model"], "gpt-4o-2024-08-06")
+
+    def test_unknown_model(self):
+        reset_mock()
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "definitely-not-a-model", "messages": []},
+        )
+        self.assertEqual(status, 404, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "model_not_found")
+        self.assertEqual(mock_requests(), [])
+
+
+class RequestValidationTests(FeatureTest):
+    """请求体解析和端点分发错误。"""
+    feature = "routing"
+
+    def setUp(self):
+        super().setUp()
+        reset_mock()
+
+    def test_invalid_json(self):
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions", b"{not json")
+        self.assertEqual(status, 400, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "invalid_json")
+        self.assertEqual(mock_requests(), [])
+
+    def test_missing_model(self):
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(status, 400, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "model_required")
+        self.assertEqual(mock_requests(), [])
+
+    def test_method_not_allowed(self):
+        status, _, raw = http_request("GET", "/ai/v1/chat/completions")
+        self.assertEqual(status, 405, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"],
+                         "method_not_allowed")
+
+    def test_unknown_endpoint(self):
+        status, _, raw = http_request(
+            "POST", "/ai/v1/does-not-exist",
+            {"model": "gpt-4o", "messages": []},
+        )
+        self.assertEqual(status, 404, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "not_found")
+        self.assertEqual(mock_requests(), [])
+
+
+class ModelsTests(FeatureTest):
+    feature = "models"
+
+    def test_models_list(self):
+        status, _, raw = http_request("GET", "/ai/v1/models")
+        self.assertEqual(status, 200, raw)
+
+        ids = [m["id"] for m in json.loads(raw)["data"]]
+        self.assertIn("gpt-4o", ids)
+        self.assertIn("gpt-4o-mini", ids)
+        self.assertIn("gpt-4o-alias", ids)
+        self.assertIn("short-alias", ids)
+        self.assertNotIn("definitely-not-a-model", ids)
+
+
+class WeightTests(FeatureTest):
+    """同 alias 多 provider 的加权随机分布。"""
+    feature = "weights"
+
+    def test_weighted_distribution(self):
+        seen = {}
+
+        for _ in range(120):
+            status, headers, raw = http_request(
+                "POST", "/ai/v1/chat/completions",
+                {"model": "gpt-4o", "messages": []},
+            )
+            self.assertEqual(status, 200, raw)
+
+            provider = header_value(headers, "X-AI-Upstream")
+            seen[provider] = seen.get(provider, 0) + 1
+
+        # 权重 2:1，两边都应该出现
+        self.assertIn("mock", seen)
+        self.assertIn("mock_b", seen)
+
+
+class EjectionTests(FeatureTest):
+    """失败 provider 被摘除后，请求转给健康 provider。"""
+    feature = "ejection"
+
+    def test_failing_provider_ejected(self):
+        failures = 0
+
+        # 先打满候选，bad_mock 连续失败 2 次后应被摘除
+        for _ in range(60):
+            status, _, _ = http_request(
+                "POST", "/eject/v1/chat/completions",
+                {"model": "gpt-4o", "messages": []},
+            )
+            if status == 503:
+                failures += 1
+
+        self.assertLessEqual(failures, 2)
+
+        # 摘除期内所有请求都应该由 mock 服务
+        for _ in range(10):
+            status, headers, raw = http_request(
+                "POST", "/eject/v1/chat/completions",
+                {"model": "gpt-4o", "messages": []},
+            )
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(header_value(headers, "X-AI-Upstream"), "mock")
+
+
+class DiscoveryTests(FeatureTest):
+    """自动发现：共享快照填充后，发现模型可路由但默认不对外列出。"""
+    feature = "discovery"
+
+    def _wait_discovered(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        raw = b""
+
+        while time.monotonic() < deadline:
+            status, _, raw = http_request(
+                "POST", "/ai/v1/chat/completions",
+                {"model": "discovered-model", "messages": []},
+            )
+            if status == 200:
+                return
+
+            time.sleep(0.2)
+
+        self.fail("discovery did not populate: %r" % raw)
+
+    def test_discovered_model_routable(self):
+        self._wait_discovered()
+
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "discovered-model", "messages": []},
+        )
+        self.assertEqual(status, 200, raw)
+
+        obj = json.loads(raw)
+        self.assertEqual(json.loads(obj["_mock"]["body"])["model"],
+                         "discovered-model")
+
+    def test_discovered_not_listed_when_auto_expose_off(self):
+        self._wait_discovered()
+
+        status, _, raw = http_request("GET", "/ai/v1/models")
+        self.assertEqual(status, 200, raw)
+
+        ids = [m["id"] for m in json.loads(raw)["data"]]
+        self.assertNotIn("discovered-model", ids)
+        self.assertIn("gpt-4o", ids)
+
+
+class TLSTests(FeatureTest):
+    """https 上游：证书校验、verify off、错误 CA/SNI。"""
+    feature = "tls"
+
+    def _post(self, path):
+        return http_request(
+            "POST", path, {"model": "gpt-4o", "messages": []})
+
+    def test_tls_verify_ok(self):
+        status, _, raw = self._post("/tls/v1/chat/completions")
+        self.assertEqual(status, 200, raw)
+
+        obj = json.loads(raw)
+        self.assertEqual(json.loads(obj["_mock"]["body"])["model"], "gpt-4o")
+
+    def test_tls_verify_off(self):
+        status, _, raw = self._post("/tls-noverify/v1/chat/completions")
+        self.assertEqual(status, 200, raw)
+
+    def test_tls_bad_ca(self):
+        status, _, raw = self._post("/tls-badca/v1/chat/completions")
+        self.assertIn(status, (502, 504), raw)
+
+    def test_tls_bad_sni(self):
+        status, _, raw = self._post("/tls-badsni/v1/chat/completions")
+        self.assertIn(status, (502, 504), raw)
+
+    def test_tls_discovery(self):
+        # tls_mock 开启了自动发现，等它把 discovered-model 写进共享区
+        deadline = time.monotonic() + 10
+        raw = b""
+
+        while time.monotonic() < deadline:
+            status, _, raw = http_request(
+                "POST", "/tls/v1/chat/completions",
+                {"model": "discovered-model", "messages": []},
+            )
+
+            if status == 200:
+                return
+
+            time.sleep(0.2)
+
+        self.fail("TLS discovery did not populate: %r" % raw)
+
+
+class StreamTests(FeatureTest):
+    feature = "stream"
+
+    def test_sse_incremental(self):
+        conn, resp = open_stream(
+            "/ai/v1/chat/completions",
+            {
+                "model": "gpt-4o",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            headers={"X-Mock-Chunk-Delay": "0.2"},
+        )
+
+        try:
+            content_type = resp.getheader("Content-Type", "")
+            self.assertTrue(content_type.startswith("text/event-stream"),
+                            content_type)
+
+            times = []
+            data_lines = []
+
+            while True:
+                line = resp.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", "replace")
+                if text.startswith("data:"):
+                    times.append(time.monotonic())
+                    data_lines.append(text)
+                    if "[DONE]" in text:
+                        break
+
+            self.assertGreaterEqual(len(data_lines), 3, data_lines)
+            self.assertTrue(any("[DONE]" in line for line in data_lines))
+
+            # If the gateway buffers the whole stream, all lines arrive in a
+            # burst and this gap collapses.
+            self.assertGreater(times[-1] - times[0], 0.15,
+                               "SSE chunks did not arrive incrementally")
+
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------- main
+
+def main():
+    global NGINX_BIN, MODULE_SO, WORKDIR, FEATURES, KEEP
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--nginx", default=os.environ.get("NGINX_BIN"))
+    parser.add_argument("--module-so", default=None)
+    parser.add_argument("--features", default="",
+                        help="comma separated: "
+                             "upstream,auth,routing,models,stream,weights,"
+                             "ejection,discovery,tls")
+    parser.add_argument("--keep", action="store_true",
+                        help="keep the temporary workdir even on success")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    NGINX_BIN = args.nginx or default_nginx()
+    MODULE_SO = args.module_so
+    FEATURES = {f.strip() for f in args.features.split(",") if f.strip()}
+    KEEP = args.keep
+    WORKDIR = tempfile.mkdtemp(prefix="ai-aggregator-test-")
+
+    loader = unittest.TestLoader()
+    suite = loader.loadTestsFromModule(sys.modules[__name__])
+    runner = unittest.TextTestRunner(verbosity=2 if args.verbose else 1)
+    result = runner.run(suite)
+
+    if not result.wasSuccessful():
+        print("\n--- nginx error.log (tail) ---")
+        print(tail_log(Path(WORKDIR) / "error.log"))
+
+        if MOCK is not None:
+            print("\n--- mock requests ---")
+            print(json.dumps(mock_requests(), indent=2)[:8000])
+
+    if KEEP or not result.wasSuccessful():
+        print("\nworkdir kept: %s" % WORKDIR)
+    else:
+        shutil.rmtree(WORKDIR, ignore_errors=True)
+
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

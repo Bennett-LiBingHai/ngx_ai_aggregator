@@ -1,0 +1,29 @@
+# 模块在 nginx 配置体系里的显示名
+ngx_addon_name=ngx_ai_aggregator_module
+
+# 模块类型：HTTP content handler 模块（不是 filter）
+ngx_module_type=HTTP
+
+# 模块名；必须与 .c 里的 ngx_module_t 变量名一致
+ngx_module_name=ngx_ai_aggregator_module
+
+# 源文件列表；auto/module 会据此填充 NGX_ADDON_SRCS（静态）
+# 或生成 ngx_ai_aggregator_module_modules.c（动态）
+ngx_module_srcs="$ngx_addon_dir/ngx_ai_aggregator_module.c \
+                  $ngx_addon_dir/ngx_ai_aggregator_config.c \
+                  $ngx_addon_dir/ngx_ai_aggregator_discovery.c \
+                  $ngx_addon_dir/ngx_ai_aggregator_handler.c \
+                  $ngx_addon_dir/ngx_ai_aggregator_json.c \
+                  $ngx_addon_dir/ngx_ai_aggregator_upstream.c"
+
+# 额外的头文件搜索路径（当前没有）
+ngx_module_incs=
+
+# 额外的依赖文件（当前没有）
+ngx_module_deps=
+
+# 额外链接的库（当前没有）
+ngx_module_libs=
+
+# 由 nginx 的 auto/module 脚本统一处理静态/动态构建
+. auto/module

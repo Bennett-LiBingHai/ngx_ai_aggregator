@@ -1,0 +1,981 @@
+/*
+ * content handler：端点分发、请求体解析、静态 alias 路由、上游转发入口。
+ *
+ * 当前能力：
+ *   - 内建端点 /health、/healthz、/metrics、/admin
+ *   - GET /v1/models：从静态路由表生成
+ *   - POST 模型端点：读取 body、解析顶层 model、alias→real 改写、转发
+ *
+ * 流式（SSE）仍在后续里程碑实现；chunked 上游响应暂不支持。
+ */
+
+
+#include "ngx_ai_aggregator.h"
+
+
+/* 发送固定内容响应；返回 send_header/output_filter 的结果。 */
+static ngx_int_t ngx_ai_send(ngx_http_request_t *r, ngx_uint_t status,
+    ngx_str_t *content_type, const char *body, size_t len);
+
+/* 发送已经构造好的 buffer；用于 /v1/models 等预拼响应，避免再拷一次。 */
+static ngx_int_t ngx_ai_send_buf(ngx_http_request_t *r, ngx_uint_t status,
+    ngx_str_t *content_type, ngx_buf_t *b);
+
+/* 发送响应并 finalize；用于异步 body 回调里的错误响应。 */
+static void ngx_ai_finish(ngx_http_request_t *r, ngx_uint_t status,
+    const char *body, size_t len);
+
+/* 比较 r->uri（或任意 ngx_str_t）是否与字面量 s 完全相等。 */
+static ngx_int_t ngx_ai_uri_eq(ngx_str_t *uri, const char *s);
+
+/* 判断 ngx_str_t 是否以 prefix 开头。 */
+static ngx_int_t ngx_ai_uri_starts(ngx_str_t *uri, ngx_str_t *prefix);
+
+/* API 请求入口：端点分发、建 ctx、异步读取 body。 */
+static ngx_int_t ngx_ai_start_api(ngx_http_request_t *r,
+    ngx_ai_aggregator_loc_conf_t *alcf);
+
+/* 请求体读完后：解析 JSON、查路由、改写 model、启动上游。 */
+static void ngx_ai_body_ready(ngx_http_request_t *r);
+
+/* 生成 /v1/models 响应。 */
+static ngx_int_t ngx_ai_models_response(ngx_http_request_t *r,
+    ngx_ai_aggregator_loc_conf_t *alcf);
+
+/* 判断后缀是否为允许的 POST 模型端点。 */
+static ngx_int_t ngx_ai_is_post_endpoint(ngx_str_t *suffix);
+
+/* 把请求体拼成连续 buffer；超过 max 返回 NGX_DECLINED。 */
+static ngx_int_t ngx_ai_read_body(ngx_http_request_t *r, ngx_str_t *body,
+    size_t max);
+
+/* 在 alias 的候选里做加权随机，跳过摘除中的 provider；返回 (provider, real)。 */
+static ngx_ai_provider_t *ngx_ai_select_route(
+    ngx_ai_aggregator_loc_conf_t *alcf, ngx_str_t *model,
+    ngx_str_t *real, ngx_uint_t *found);
+
+/* 判断某个 provider 是否已有该 alias 的静态路由（避免和发现结果重复加权）。 */
+static ngx_int_t ngx_ai_static_has_provider(
+    ngx_ai_aggregator_loc_conf_t *alcf, ngx_ai_provider_t *p,
+    ngx_str_t *model);
+
+/* 在 provider 的共享发现快照里查 model。 */
+static ngx_int_t ngx_ai_discovered_has(ngx_ai_provider_t *p,
+    ngx_str_t *model);
+
+/* 判断 route[i] 的 alias 是否在前面出现过（用于 /v1/models 去重）。 */
+static ngx_int_t ngx_ai_alias_seen(ngx_ai_route_t *routes, ngx_uint_t i);
+
+/* 把 body 里的 model 原始区间替换成 real。 */
+static ngx_int_t ngx_ai_rewrite_model(ngx_http_request_t *r, ngx_str_t *body,
+    ngx_ai_json_req_t *req, ngx_str_t *real);
+
+
+/* JSON 响应的 Content-Type。 */
+static ngx_str_t  ngx_ai_json_type = ngx_string("application/json");
+
+/* 纯文本响应的 Content-Type（/metrics）。 */
+static ngx_str_t  ngx_ai_text_type = ngx_string("text/plain");
+
+/* /admin 端点的绝对路径前缀；内建端点不参与 ai_aggregator_prefix。 */
+static ngx_str_t  ngx_ai_admin_prefix = ngx_string("/admin");
+
+
+/* 允许转发的 POST 模型端点；以 ngx_null_string 结尾。 */
+static ngx_str_t  ngx_ai_post_endpoints[] = {
+    ngx_string("chat/completions"),
+    ngx_string("completions"),
+    ngx_string("embeddings"),
+    ngx_string("images/generations"),
+    ngx_string("audio/speech"),
+    ngx_null_string
+};
+
+
+/* /health 响应体：只表示 worker 存活，不检查上游。 */
+static const char  ngx_ai_health_body[] =
+    "{\"status\":\"ok\"}\n";
+
+/* /healthz 响应体：当前恒为 ready，后续改为基于被动状态。 */
+static const char  ngx_ai_ready_body[] =
+    "{\"status\":\"ok\",\"ready\":true}\n";
+
+/* /metrics 占位响应体。 */
+static const char  ngx_ai_metrics_body[] =
+    "# ai_aggregator skeleton\n";
+
+/* /admin 占位响应体。 */
+static const char  ngx_ai_admin_body[] =
+    "{\"status\":\"skeleton\"}\n";
+
+/* API 请求找不到可用 provider 时的 503。 */
+static const char  ngx_ai_unavailable_body[] =
+    "{\"error\":{\"message\":\"no upstream available\","
+    "\"type\":\"server_error\",\"param\":null,"
+    "\"code\":\"upstream_unavailable\"}}\n";
+
+/* 不匹配任何已启用端点时的 404。 */
+static const char  ngx_ai_not_found_body[] =
+    "{\"error\":{\"message\":\"not found\","
+    "\"type\":\"invalid_request_error\",\"param\":null,"
+    "\"code\":\"not_found\"}}\n";
+
+/* 请求体不是合法 JSON。 */
+static const char  ngx_ai_invalid_json_body[] =
+    "{\"error\":{\"message\":\"invalid JSON request body\","
+    "\"type\":\"invalid_request_error\",\"param\":null,"
+    "\"code\":\"invalid_json\"}}\n";
+
+/* 缺少 model 字段。 */
+static const char  ngx_ai_model_required_body[] =
+    "{\"error\":{\"message\":\"model is required\","
+    "\"type\":\"invalid_request_error\",\"param\":null,"
+    "\"code\":\"model_required\"}}\n";
+
+/* model 不在可路由集合里。 */
+static const char  ngx_ai_model_not_found_body[] =
+    "{\"error\":{\"message\":\"model not found\","
+    "\"type\":\"invalid_request_error\",\"param\":null,"
+    "\"code\":\"model_not_found\"}}\n";
+
+/* 请求体超过 request_max_json。 */
+static const char  ngx_ai_too_large_body[] =
+    "{\"error\":{\"message\":\"request body too large\","
+    "\"type\":\"invalid_request_error\",\"param\":null,"
+    "\"code\":\"request_too_large\"}}\n";
+
+/* 方法不允许。 */
+static const char  ngx_ai_method_body[] =
+    "{\"error\":{\"message\":\"method not allowed\","
+    "\"type\":\"invalid_request_error\",\"param\":null,"
+    "\"code\":\"method_not_allowed\"}}\n";
+
+/* 模块内部错误。 */
+static const char  ngx_ai_internal_body[] =
+    "{\"error\":{\"message\":\"internal error\","
+    "\"type\":\"server_error\",\"param\":null,"
+    "\"code\":\"internal_error\"}}\n";
+
+
+/*
+ * content handler 入口。
+ * r 为当前请求；返回内容下发结果，由 content phase 负责 finalize。
+ *
+ * 分发顺序：
+ *   1. 绝对路径内建端点（/health、/healthz、/metrics、/admin）
+ *   2. ai_aggregator_prefix 下的 API 请求
+ *   3. 其他 → 404 JSON
+ */
+ngx_int_t
+ngx_ai_aggregator_handler(ngx_http_request_t *r)
+{
+    ngx_ai_aggregator_loc_conf_t  *alcf;  /* 当前 location 的模块配置 */
+
+    alcf = ngx_http_get_module_loc_conf(r, ngx_ai_aggregator_module);
+
+    /* 内建端点：绝对路径，优先于 prefix */
+    if (alcf->health && ngx_ai_uri_eq(&r->uri, "/health")) {
+        return ngx_ai_send(r, NGX_HTTP_OK, &ngx_ai_json_type,
+                           ngx_ai_health_body,
+                           sizeof(ngx_ai_health_body) - 1);
+    }
+
+    if (alcf->health && ngx_ai_uri_eq(&r->uri, "/healthz")) {
+        return ngx_ai_send(r, NGX_HTTP_OK, &ngx_ai_json_type,
+                           ngx_ai_ready_body,
+                           sizeof(ngx_ai_ready_body) - 1);
+    }
+
+    if (alcf->metrics && ngx_ai_uri_eq(&r->uri, "/metrics")) {
+        return ngx_ai_send(r, NGX_HTTP_OK, &ngx_ai_text_type,
+                           ngx_ai_metrics_body,
+                           sizeof(ngx_ai_metrics_body) - 1);
+    }
+
+    if (alcf->admin && ngx_ai_uri_starts(&r->uri, &ngx_ai_admin_prefix)) {
+        return ngx_ai_send(r, NGX_HTTP_OK, &ngx_ai_json_type,
+                           ngx_ai_admin_body,
+                           sizeof(ngx_ai_admin_body) - 1);
+    }
+
+    /* API 面：端点分发 + 模型路由 */
+    if (alcf->api && ngx_ai_uri_starts(&r->uri, &alcf->prefix)) {
+        return ngx_ai_start_api(r, alcf);
+    }
+
+    return ngx_ai_send(r, NGX_HTTP_NOT_FOUND, &ngx_ai_json_type,
+                       ngx_ai_not_found_body,
+                       sizeof(ngx_ai_not_found_body) - 1);
+}
+
+
+/*
+ * API 请求入口。
+ *
+ * 先按 suffix 分发：
+ *   - models：GET/HEAD 直接生成
+ *   - 允许的 POST 模型端点：异步读 body，交给 ngx_ai_body_ready
+ *   - 其他：404
+ */
+static ngx_int_t
+ngx_ai_start_api(ngx_http_request_t *r, ngx_ai_aggregator_loc_conf_t *alcf)
+{
+    ngx_ai_aggregator_ctx_t  *ctx;    /* 本次请求的模块上下文 */
+    ngx_str_t                 suffix; /* ai_aggregator_prefix 之后的路径 */
+    ngx_int_t                 rc;     /* 读 body 的返回值 */
+
+    if (alcf->resolved == NULL || alcf->resolved->nelts == 0) {
+        return ngx_ai_send(r, NGX_HTTP_SERVICE_UNAVAILABLE,
+                           &ngx_ai_json_type, ngx_ai_unavailable_body,
+                           sizeof(ngx_ai_unavailable_body) - 1);
+    }
+
+    if (r->uri.len < alcf->prefix.len) {
+        return ngx_ai_send(r, NGX_HTTP_NOT_FOUND, &ngx_ai_json_type,
+                           ngx_ai_not_found_body,
+                           sizeof(ngx_ai_not_found_body) - 1);
+    }
+
+    suffix.data = r->uri.data + alcf->prefix.len;
+    suffix.len = r->uri.len - alcf->prefix.len;
+
+    /* GET/HEAD /v1/models：从路由表生成 */
+    if (ngx_ai_uri_eq(&suffix, "models")) {
+        if (r->method != NGX_HTTP_GET && r->method != NGX_HTTP_HEAD) {
+            return ngx_ai_send(r, NGX_HTTP_NOT_ALLOWED, &ngx_ai_json_type,
+                               ngx_ai_method_body,
+                               sizeof(ngx_ai_method_body) - 1);
+        }
+
+        return ngx_ai_models_response(r, alcf);
+    }
+
+    if (!ngx_ai_is_post_endpoint(&suffix)) {
+        return ngx_ai_send(r, NGX_HTTP_NOT_FOUND, &ngx_ai_json_type,
+                           ngx_ai_not_found_body,
+                           sizeof(ngx_ai_not_found_body) - 1);
+    }
+
+    if (r->method != NGX_HTTP_POST) {
+        return ngx_ai_send(r, NGX_HTTP_NOT_ALLOWED, &ngx_ai_json_type,
+                           ngx_ai_method_body,
+                           sizeof(ngx_ai_method_body) - 1);
+    }
+
+    ctx = ngx_pcalloc(r->pool, sizeof(ngx_ai_aggregator_ctx_t));
+    if (ctx == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    ctx->head = (r->method == NGX_HTTP_HEAD);
+
+    /* audio/speech 的响应是二进制流，按流式处理 */
+    if (suffix.len == sizeof("audio/speech") - 1
+        && ngx_strncmp(suffix.data, "audio/speech", suffix.len) == 0)
+    {
+        ctx->streaming = 1;
+    }
+
+    ngx_http_set_ctx(r, ctx, ngx_ai_aggregator_module);
+
+    rc = ngx_http_read_client_request_body(r, ngx_ai_body_ready);
+    if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+        return rc;
+    }
+
+    /* body 读完或正在读；回调会接管请求生命周期 */
+    return NGX_DONE;
+}
+
+
+/*
+ * 请求体读取完成后的回调。
+ *
+ * 解析顶层 model/stream，在 location 的静态路由表里找 alias，必要时
+ * 改写 body 中的 model，然后建立 core upstream。
+ */
+static void
+ngx_ai_body_ready(ngx_http_request_t *r)
+{
+    ngx_ai_aggregator_ctx_t        *ctx;      /* 请求上下文 */
+    ngx_ai_aggregator_loc_conf_t   *alcf;     /* location 配置 */
+    ngx_ai_aggregator_main_conf_t  *amcf;     /* 全局配置 */
+    ngx_ai_provider_t              *provider; /* 命中的 provider */
+    ngx_str_t                       real;     /* 上游真实模型名 */
+    ngx_ai_json_req_t               jreq;     /* JSON 顶层字段 */
+    ngx_str_t                       body;     /* 连续请求体 */
+    ngx_int_t                       rc;       /* 读 body 的返回值 */
+    ngx_uint_t                      found;    /* alias 是否存在（用于 404/503） */
+
+    ctx = ngx_http_get_module_ctx(r, ngx_ai_aggregator_module);
+    alcf = ngx_http_get_module_loc_conf(r, ngx_ai_aggregator_module);
+    amcf = ngx_http_get_module_main_conf(r, ngx_ai_aggregator_module);
+
+    if (ctx == NULL) {
+        ngx_ai_finish(r, NGX_HTTP_INTERNAL_SERVER_ERROR, ngx_ai_internal_body,
+                      sizeof(ngx_ai_internal_body) - 1);
+        return;
+    }
+
+    //收集整个请求体
+    rc = ngx_ai_read_body(r, &body, amcf->request_max_json);
+
+    if (rc == NGX_DECLINED) {
+        ngx_ai_finish(r, NGX_HTTP_REQUEST_ENTITY_TOO_LARGE,
+                      ngx_ai_too_large_body,
+                      sizeof(ngx_ai_too_large_body) - 1);
+        return;
+    }
+
+    if (rc != NGX_OK) {
+        ngx_ai_finish(r, NGX_HTTP_INTERNAL_SERVER_ERROR, ngx_ai_internal_body,
+                      sizeof(ngx_ai_internal_body) - 1);
+        return;
+    }
+
+    //提取请求信息
+    if (ngx_ai_json_parse_request(body.data, body.len, &jreq) != NGX_OK) {
+        ngx_ai_finish(r, NGX_HTTP_BAD_REQUEST, ngx_ai_invalid_json_body,
+                      sizeof(ngx_ai_invalid_json_body) - 1);
+        return;
+    }
+
+    if (!jreq.has_model || jreq.model.len == 0) {
+        ngx_ai_finish(r, NGX_HTTP_BAD_REQUEST, ngx_ai_model_required_body,
+                      sizeof(ngx_ai_model_required_body) - 1);
+        return;
+    }
+
+    /* stream:true 走非缓冲转发 */
+    ctx->streaming = ctx->streaming || jreq.stream;
+
+    //查找模型路由：alias 不存在 404；全部候选被摘除 503
+    provider = ngx_ai_select_route(alcf, &jreq.model, &real, &found);
+
+    if (provider == NULL) {
+        if (found) {
+            ngx_ai_finish(r, NGX_HTTP_SERVICE_UNAVAILABLE,
+                          ngx_ai_unavailable_body,
+                          sizeof(ngx_ai_unavailable_body) - 1);
+
+        } else {
+            ngx_ai_finish(r, NGX_HTTP_NOT_FOUND, ngx_ai_model_not_found_body,
+                          sizeof(ngx_ai_model_not_found_body) - 1);
+        }
+
+        return;
+    }
+
+    ctx->provider = provider;
+
+    //替换model
+    /* alias != real 时只替换 model 字符串值的字节区间 */
+    if (real.len != jreq.model.len
+        || ngx_strncmp(real.data, jreq.model.data, jreq.model.len) != 0)
+    {
+        if (ngx_ai_rewrite_model(r, &body, &jreq, &real) != NGX_OK) {
+            ngx_ai_finish(r, NGX_HTTP_INTERNAL_SERVER_ERROR,
+                          ngx_ai_internal_body,
+                          sizeof(ngx_ai_internal_body) - 1);
+            return;
+        }
+    }
+
+    if (ngx_ai_upstream_start(r, provider) != NGX_OK) {
+        ngx_ai_finish(r, NGX_HTTP_INTERNAL_SERVER_ERROR, ngx_ai_internal_body,
+                      sizeof(ngx_ai_internal_body) - 1);
+        return;
+    }
+}
+
+
+/*
+ * 生成 /v1/models 响应。
+ * 只列静态路由表里的 alias（发现模型和 auto_expose 留到后续）。
+ */
+static ngx_int_t
+ngx_ai_models_response(ngx_http_request_t *r,
+    ngx_ai_aggregator_loc_conf_t *alcf)
+{
+    static const char  prefix[] = "{\"object\":\"list\",\"data\":[";
+    static const char  suffix[] = "]}";
+    static const char  item_fmt[] =
+        "{\"id\":\"%V\",\"object\":\"model\",\"owned_by\":\"ai-gateway\"}";
+
+    ngx_ai_route_t  *routes;      /* 路由数组首元素 */
+    ngx_uint_t       i;           /* 路由下标 */
+    ngx_uint_t       first;       /* 是否还是第一个输出的 alias */
+    size_t           len;         /* 响应体总长度 */
+    size_t           item_len;    /* item_fmt 去掉 %V 后的固定长度 */
+    ngx_buf_t       *b;           /* 预拼的响应 buffer */
+    u_char          *last;        /* 写指针 */
+
+    routes = alcf->routes ? alcf->routes->elts : NULL;
+
+    //计算响应体长度；多候选路由表要按 alias 去重
+    item_len = sizeof(item_fmt) - 1 - 2;  /* %V 占 2 个字符 */
+
+    len = (sizeof(prefix) - 1) + (sizeof(suffix) - 1);
+    first = 1;
+
+    if (routes) {
+        for (i = 0; i < alcf->routes->nelts; i++) {
+            if (ngx_ai_alias_seen(routes, i)) {
+                continue;
+            }
+
+            len += item_len + routes[i].alias.len + (first ? 0 : 1);
+            first = 0;
+        }
+    }
+
+    b = ngx_create_temp_buf(r->pool, len);
+    if (b == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    //填充响应体
+    last = ngx_cpymem(b->pos, prefix, sizeof(prefix) - 1);
+    first = 1;
+
+    if (routes) {
+        for (i = 0; i < alcf->routes->nelts; i++) {
+            if (ngx_ai_alias_seen(routes, i)) {
+                continue;
+            }
+
+            if (!first) {
+                *last++ = ',';
+            }
+
+            last = ngx_sprintf(last, item_fmt, &routes[i].alias);
+            first = 0;
+        }
+    }
+
+    last = ngx_cpymem(last, suffix, sizeof(suffix) - 1);
+
+    b->last = last;
+    b->last_buf = 1;
+    b->last_in_chain = 1;
+
+    return ngx_ai_send_buf(r, NGX_HTTP_OK, &ngx_ai_json_type, b);
+}
+
+
+/*
+ * 判断 suffix 是否是允许的 POST 模型端点。
+ */
+static ngx_int_t
+ngx_ai_is_post_endpoint(ngx_str_t *suffix)
+{
+    ngx_str_t  *e;  /* 端点数组当前项 */
+
+    for (e = ngx_ai_post_endpoints; e->len; e++) {
+        if (suffix->len == e->len
+            && ngx_strncmp(suffix->data, e->data, e->len) == 0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * 把 r->request_body->bufs 拼成一个连续 buffer。
+ *
+ * 返回：
+ *   NGX_OK       成功（body 可能为空）
+ *   NGX_DECLINED 超过 max
+ *   NGX_ERROR    读失败
+ */
+static ngx_int_t
+ngx_ai_read_body(ngx_http_request_t *r, ngx_str_t *body, size_t max)
+{
+    ngx_chain_t  *cl;    /* 请求体链 */
+    ngx_buf_t    *b;     /* 当前 buf */
+    ngx_file_t   *file;  /* temp file 的 ngx_file_t */
+    u_char       *p;     /* 输出写指针 */
+    off_t         total; /* 总体长度 */
+    off_t         chunk; /* 当前 buf 长度 */
+    ssize_t       n;     /* ngx_read_file 返回长度 */
+
+    body->data = NULL;
+    body->len = 0;
+
+    if (r->request_body == NULL || r->request_body->bufs == NULL) {
+        return NGX_OK;
+    }
+
+    /* 第一遍：计算长度并检查上限 */
+    total = 0;
+
+    for (cl = r->request_body->bufs; cl; cl = cl->next) {
+        b = cl->buf;
+
+        if (b->in_file) {
+            chunk = b->file_last - b->file_pos;
+
+        } else {
+            chunk = b->last - b->pos;
+        }
+
+        total += chunk;
+
+        if (total > (off_t) max) {
+            return NGX_DECLINED;
+        }
+    }
+
+    if (total == 0) {
+        return NGX_OK;
+    }
+
+    p = ngx_pnalloc(r->pool, (size_t) total);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    body->data = p;
+    body->len = (size_t) total;
+
+    /* 第二遍：复制内存 buf，或从 temp file 读 */
+    for (cl = r->request_body->bufs; cl; cl = cl->next) {
+        b = cl->buf;
+
+        if (b->in_file) {
+            chunk = b->file_last - b->file_pos;
+
+            file = b->file;
+
+            if (file == NULL) {
+                if (r->request_body->temp_file == NULL) {
+                    return NGX_ERROR;
+                }
+
+                file = &r->request_body->temp_file->file;
+            }
+
+            n = ngx_read_file(file, p, (size_t) chunk, b->file_pos);
+
+            if (n == NGX_ERROR || n != chunk) {
+                return NGX_ERROR;
+            }
+
+            p += chunk;
+
+        } else {
+            chunk = b->last - b->pos;
+
+            ngx_memcpy(p, b->pos, (size_t) chunk);
+            p += chunk;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * 在 alias 的候选里按 weight 做无状态加权随机。
+ *
+ * 候选 = 静态路由（alias=real）+ 开启发现的 provider 的共享快照。
+ * 发现的模型 alias=real，所以 real 直接指向请求里的 model。
+ *
+ * 权重是配置期静态值，所有 worker 相同；每次请求独立抽样，全局无偏，
+ * 不需要共享 current_weight，也不引入热路径锁。
+ *
+ * *found = 1 表示 alias 存在；返回 NULL 且 found=1 说明所有候选都被
+ * 摘除，调用方应返回 503；found=0 则是未知模型 404。
+ */
+static ngx_ai_provider_t *
+ngx_ai_select_route(ngx_ai_aggregator_loc_conf_t *alcf, ngx_str_t *model,
+    ngx_str_t *real, ngx_uint_t *found)
+{
+    ngx_ai_route_t     *routes;     /* 静态路由数组 */
+    ngx_ai_provider_t **providers;  /* 引用的 provider 数组 */
+    ngx_ai_provider_t  *p;          /* 当前 provider */
+    ngx_int_t           total;      /* 可用候选权重总和 */
+    ngx_int_t           rnd;        /* 本轮随机点 */
+    ngx_uint_t          i;          /* 遍历下标 */
+
+    *found = 0;
+    total = 0;
+
+    /* 第一遍：静态候选 */
+    if (alcf->routes) {
+        routes = alcf->routes->elts;
+
+        for (i = 0; i < alcf->routes->nelts; i++) {
+            if (routes[i].alias.len != model->len
+                || ngx_strncmp(routes[i].alias.data, model->data, model->len)
+                   != 0)
+            {
+                continue;
+            }
+
+            *found = 1;
+
+            if (!ngx_ai_provider_available(routes[i].provider)) {
+                continue;
+            }
+
+            total += routes[i].weight;
+        }
+    }
+
+    /* 第一遍：发现候选（同一 provider 已有静态路由时跳过） */
+    if (alcf->resolved) {
+        providers = alcf->resolved->elts;
+
+        for (i = 0; i < alcf->resolved->nelts; i++) {
+            p = providers[i];
+
+            if (!p->discovery   // 没开自动发现
+                || !ngx_ai_provider_available(p)// 被摘除
+                || ngx_ai_static_has_provider(alcf, p, model)// 该 provider 已对这个 alias 有静态声明
+                || !ngx_ai_discovered_has(p, model))// 共享快照里没有这个模型
+            {
+                continue;
+            }
+
+            *found = 1;
+            total += p->weight;
+        }
+    }
+
+    if (total <= 0) {
+        return NULL;
+    }
+
+    /* 第二遍：静态候选按权重区间落点 */
+    rnd = ngx_random() % total;
+
+    if (alcf->routes) {
+        routes = alcf->routes->elts;
+
+        for (i = 0; i < alcf->routes->nelts; i++) {
+            if (routes[i].alias.len != model->len
+                || ngx_strncmp(routes[i].alias.data, model->data, model->len)
+                   != 0
+                || !ngx_ai_provider_available(routes[i].provider))
+            {
+                continue;
+            }
+
+            if (rnd < routes[i].weight) {
+                *real = routes[i].real;
+                return routes[i].provider;
+            }
+
+            rnd -= routes[i].weight;
+        }
+    }
+
+    /* 第二遍：发现候选 */
+    if (alcf->resolved) {
+        providers = alcf->resolved->elts;
+
+        for (i = 0; i < alcf->resolved->nelts; i++) {
+            p = providers[i];
+
+            if (!p->discovery
+                || !ngx_ai_provider_available(p)
+                || ngx_ai_static_has_provider(alcf, p, model)
+                || !ngx_ai_discovered_has(p, model))
+            {
+                continue;
+            }
+
+            if (rnd < p->weight) {
+                *real = *model;
+                return p;
+            }
+
+            rnd -= p->weight;
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * 判断 provider 是否已经为该 alias 提供了静态候选。
+ * 用于避免同一 provider 的静态声明和发现结果被重复加权。
+ */
+static ngx_int_t
+ngx_ai_static_has_provider(ngx_ai_aggregator_loc_conf_t *alcf,
+    ngx_ai_provider_t *p, ngx_str_t *model)
+{
+    ngx_ai_route_t  *routes;  /* 静态路由数组 */
+    ngx_uint_t       i;       /* 遍历下标 */
+
+    if (alcf->routes == NULL) {
+        return 0;
+    }
+
+    routes = alcf->routes->elts;
+
+    for (i = 0; i < alcf->routes->nelts; i++) {
+        if (routes[i].provider == p
+            && routes[i].alias.len == model->len
+            && ngx_strncmp(routes[i].alias.data, model->data, model->len)
+               == 0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * 在 provider 的共享发现快照里查 model。
+ *
+ * 快照用 seqlock 写入：seq 为奇数时表示写入中，读到的前后 seq 不一致
+ * 就重试；最多重试 3 次，失败按未命中处理，绝不阻塞请求。
+ */
+static ngx_int_t
+ngx_ai_discovered_has(ngx_ai_provider_t *p, ngx_str_t *model)
+{
+    ngx_ai_models_slot_t  *slot;   /* provider 的快照 slot */
+    ngx_atomic_t           seq1, seq2; /* 读写前后的 seqlock */
+    u_char                *data;   /* 名字池 */
+    size_t                 off;    /* 名字池偏移 */
+    size_t                 data_len; /* 名字池长度 */
+    ngx_uint_t             count;  /* 模型数量 */
+    ngx_uint_t             name_len; /* 当前名字长度 */
+    ngx_uint_t             i;      /* 模型下标 */
+    ngx_uint_t             attempt;/* 重试次数 */
+    ngx_uint_t             found;  /* 本次扫描是否命中 */
+
+    slot = p->models_slot;
+
+    if (slot == NULL || slot->last_success == 0) {
+        return 0;
+    }
+
+    for (attempt = 0; attempt < 3; attempt++) {
+        seq1 = slot->seq;
+
+        if (seq1 & 1) {
+            continue;
+        }
+
+        ngx_memory_barrier();
+
+        data_len = (size_t) slot->data_len;
+        count = (ngx_uint_t) slot->count;
+
+        if (data_len > p->models_capacity) {
+            continue;
+        }
+
+        data = (u_char *) slot + sizeof(ngx_ai_models_slot_t);
+        off = 0;
+        found = 0;
+
+        //ngx_ai_models_slot_t后面跟着name_len|name|name_len|name...
+        for (i = 0; i < count && off + 2 <= data_len; i++) {
+            name_len = ((ngx_uint_t) data[off] << 8) | data[off + 1];
+            off += 2;
+
+            if (name_len > data_len - off) {
+                break;
+            }
+
+            if (name_len == model->len
+                && ngx_strncmp(data + off, model->data, model->len) == 0)
+            {
+                found = 1;
+                break;
+            }
+
+            off += name_len;
+        }
+
+        ngx_memory_barrier();
+        seq2 = slot->seq;
+
+        if (seq1 == seq2) {
+            return found;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * 判断 routes[i] 的 alias 是否在前面出现过。
+ * /v1/models 用它在多候选路由表里去重。
+ */
+static ngx_int_t
+ngx_ai_alias_seen(ngx_ai_route_t *routes, ngx_uint_t i)
+{
+    ngx_uint_t  j;  /* 前序路由下标 */
+
+    for (j = 0; j < i; j++) {
+        if (routes[j].alias.len == routes[i].alias.len
+            && ngx_strncmp(routes[j].alias.data, routes[i].alias.data,
+                           routes[i].alias.len) == 0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * 把 body 中 model 值 [model_start, model_end) 替换成 real。
+ * 只改这一段，其他字节原样保留；替换后重建 request_body->bufs。
+ */
+static ngx_int_t
+ngx_ai_rewrite_model(ngx_http_request_t *r, ngx_str_t *body,
+    ngx_ai_json_req_t *req, ngx_str_t *real)
+{
+    size_t        prefix_len;  /* model 之前的字节数 */
+    size_t        suffix_len;  /* model 之后的字节数 */
+    size_t        new_len;     /* 新 body 长度 */
+    ngx_buf_t    *b;           /* 新 body buf */
+    ngx_chain_t  *cl;          /* 新 body chain */
+
+    prefix_len = req->model_start;
+    suffix_len = body->len - req->model_end;
+
+    new_len = prefix_len + real->len + suffix_len;
+
+    b = ngx_create_temp_buf(r->pool, new_len);
+    if (b == NULL) {
+        return NGX_ERROR;
+    }
+
+    b->last = ngx_cpymem(b->last, body->data, prefix_len);
+    b->last = ngx_cpymem(b->last, real->data, real->len);
+    b->last = ngx_cpymem(b->last, body->data + req->model_end, suffix_len);
+
+    b->last_buf = 1;
+    b->last_in_chain = 1;
+
+    cl = ngx_alloc_chain_link(r->pool);
+    if (cl == NULL) {
+        return NGX_ERROR;
+    }
+
+    cl->buf = b;
+    cl->next = NULL;
+
+    /* core 在 init_request 里会从 r->request_body->bufs 取 request_bufs */
+    r->request_body->bufs = cl;
+
+    return NGX_OK;
+}
+
+
+/*
+ * 发送固定内容响应。
+ *
+ * 这里直接构造响应头和内存 buffer，不经过 upstream；适用于内建端点和
+ * 模块自己生成的错误。返回内容下发的结果。
+ */
+static ngx_int_t
+ngx_ai_send(ngx_http_request_t *r, ngx_uint_t status, ngx_str_t *content_type,
+    const char *body, size_t len)
+{
+    ngx_buf_t  *b;  /* 响应体 buffer */
+
+    b = ngx_create_temp_buf(r->pool, len);
+    if (b == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    b->last = ngx_cpymem(b->last, body, len);
+    b->last_buf = (r == r->main);
+    b->last_in_chain = 1;
+
+    return ngx_ai_send_buf(r, status, content_type, b);
+}
+
+
+/*
+ * 发送已经构造好的 buffer。
+ *
+ * 与 ngx_ai_send 共用头部逻辑，但不再复制 body；调用方负责填好
+ * b->pos/b->last 以及 last_buf/last_in_chain。
+ */
+static ngx_int_t
+ngx_ai_send_buf(ngx_http_request_t *r, ngx_uint_t status,
+    ngx_str_t *content_type, ngx_buf_t *b)
+{
+    ngx_chain_t  out; /* 单节点输出链 */
+    ngx_int_t    rc;  /* ngx_http_send_header 的返回值 */
+
+    r->headers_out.status = status;
+
+    r->headers_out.content_type = *content_type;
+    r->headers_out.content_type_len = content_type->len;
+    r->headers_out.content_type_lowcase = NULL;
+
+    r->headers_out.content_length_n = b ? (off_t) (b->last - b->pos) : 0;
+
+    rc = ngx_http_send_header(r);
+
+    /* HEAD 请求、无 body 或发送头失败时不再走 output_filter */
+    if (rc == NGX_ERROR || rc > NGX_OK || r->header_only || b == NULL) {
+        return rc;
+    }
+
+    out.buf = b;
+    out.next = NULL;
+
+    return ngx_http_output_filter(r, &out);
+}
+
+
+/*
+ * 发送并 finalize。
+ * 用于 body 异步回调里已经无法把 rc 返回给 content phase 的场景。
+ */
+static void
+ngx_ai_finish(ngx_http_request_t *r, ngx_uint_t status, const char *body,
+    size_t len)
+{
+    ngx_int_t  rc;  /* send 的返回值 */
+
+    rc = ngx_ai_send(r, status, &ngx_ai_json_type, body, len);
+    ngx_http_finalize_request(r, rc);
+}
+
+
+/*
+ * 比较 uri 与 C 字符串 s 是否完全相等。
+ * 返回非 0 表示相等，0 表示不相等。
+ */
+static ngx_int_t
+ngx_ai_uri_eq(ngx_str_t *uri, const char *s)
+{
+    size_t  len;  /* 字面量的长度，避免每次调用 strlen */
+
+    len = ngx_strlen(s);
+
+    return (uri->len == len
+            && ngx_strncmp(uri->data, s, len) == 0);
+}
+
+
+/*
+ * 判断 uri 是否以 prefix 开头。
+ * 返回非 0 表示匹配，0 表示不匹配。
+ */
+static ngx_int_t
+ngx_ai_uri_starts(ngx_str_t *uri, ngx_str_t *prefix)
+{
+    return (uri->len >= prefix->len
+            && ngx_strncmp(uri->data, prefix->data, prefix->len) == 0);
+}
