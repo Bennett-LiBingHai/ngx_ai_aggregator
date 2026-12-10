@@ -257,7 +257,7 @@ openai_east     sk-yyyyyyyy
 - 拉取使用模块自带的异步 HTTP(S) 客户端（DNS + TLS/SNI + 校验 + 读超时 + abort + 响应上限），响应支持 Content-Length、connection-close 和 chunked。这是一个独立子系统，不要指望复用请求路径的代码；hostname 必须配置 http级`resolver`。
 - 共享区按 provider 存"模型列表 + 状态 + 最后成功时间"；固定 slot 数据区，写入用 seqlock，读侧无锁。**不要跨进程存指针**，名字池内联在 slot 里。
 - 响应超过 `ai_models_fetch_max_size` 直接丢弃；429 目前按普通失败重试（Retry-After 处理是收尾项）。
-- 失败保留上一次成功结果；超过 `stale_ttl` 视为 stale（读取时派生），但**继续服务旧列表**；接入 `/healthz` 和指标是收尾项。
+- 失败保留上一次成功结果；超过 `stale_ttl` 视为 stale（读取时派生），但**继续服务旧列表**；stale 已计入 `/healthz` readiness，发现指标待做。
 - 首次启动尚未成功时，回退到静态 `models`；静态也为空时，请求按"模型不存在"处理（404），直到首轮发现成功。
 - reload 时用固定 tag 注册共享区，name/size 相同则复用旧数据；不同则冷启动。
 
@@ -304,7 +304,8 @@ ai_client_key_file /etc/nginx/ai_clients.conf;
 | `/healthz` | readiness：当前 location 引用的 provider 里至少一个可用 | 可用 200，否则 503；body 给计数摘要 |
 
 - 只读缓存/被动状态，**不做同步主动探测**，避免健康检查本身把请求拖死。
-- 启用发现时，provider 的快照超过 `stale_ttl` 视为不可用；未超过的 stale 仍算可用。
+- 可用 = 不在摘除期，且（开启发现时）快照不 stale（`stale_ttl=0` 不判 stale）；发现尚未成功过（INIT/FAIL）不降级，仍按静态 `models` 可用。
+- body：`{"status":"ok|unavailable","ready":true|false,"providers":{"total":N,"available":M}}`，HTTP 状态 200/503 与 `ready` 一致。
 - 每 provider 的详细状态（地址、模型数、最后成功时间、摘除状态）放 `/admin/status`。
 - 没有引用任何 provider 时：`/health` 仍 200，`/healthz` 503。
 

@@ -74,7 +74,8 @@ AI 网关模块的 v1 骨架。行为/配置语义见 [`docs/ai聚合模块设�
 - 自动发现只支持 raw `http(s)://` 上游；`upstream://` + discovery 配置期 EMERG。
   `auto_expose off`（默认）时发现的模型只参与路由、不在 `/v1/models` 列出；
   `on` 时列入可见集合并按名字去重（与静态 alias 同名只列一次）。
-  stale 时继续用旧快照，`/healthz` 暂未把 stale 计入 readiness。
+  stale 时继续用旧快照；`/healthz` 把 stale 和摘除状态计入 readiness
+  （引用到的 provider 全部不可用或未引用任何 provider 时返回 503）。
 - 不做请求级重试：同请求 failover 列为可选里程碑（仅连接阶段，默认 off）；
   配额/usage 未做；请求体 gzip 暂返回 400 而不是 415。
 
@@ -139,8 +140,8 @@ M0 + 凭据 + 静态路由 + SSE + 非流式 chunked + 加权随机/摘除 + TLS
 `--features upstream,auth,routing,models,stream,weights,ejection,discovery,tls`
 全绿。后续：
 
-1. `$ai_*` 变量、指标、admin 实际内容、readiness 逻辑。
-2. 发现相关收尾：stale 计入 readiness、发现指标。
+1. `$ai_*` 变量、指标、admin 实际内容。
+2. 发现相关收尾：发现指标。
 
 可选（未排期）：同请求**连接阶段** failover（`ai_upstream_retry` /
 `ai_upstream_retry_tries`），默认 off；请求字节已发出或首字节已返回后不重试。

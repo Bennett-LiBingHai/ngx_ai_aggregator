@@ -114,7 +114,7 @@ clcf->handler = ngx_ai_aggregator_handler;
 > alias→real 改写、`/v1/models` 生成、端点白名单、流式/非流式两种
 > chunked 解码、无状态加权随机选路、共享区被动摘除，以及 https/TLS
 > （SNI、证书校验、ssl_verify off），以及自动发现（HTTP/HTTPS 拉取、共享快照、
-> 路由接入、`auto_expose` 可见集合）。剩余可观测性，以及 stale readiness、
+> 路由接入、`auto_expose` 可见集合、stale readiness）。剩余可观测性，以及
 > 发现指标等收尾项。
 
 ---
@@ -698,7 +698,7 @@ for (retry = 0; retry < 3; retry++) {
 
 - 失败保留上一次成功数据；没有成功过时 `state = FAIL`，有数据则保持旧快照。
 - `last_success` 超过 `ai_models_stale_ttl` 视为 stale；请求仍可路由到旧模型列表。状态由 `ngx_ai_discovery_state()` 在读取时派生（0 = 不判 stale）。
-- `/healthz` 目前还没把 stale 计入 readiness（后续可观测性里程碑补）。
+- `/healthz` 已按可用 provider 数返回 200/503：可用 = 不在摘除期且（发现开启时）快照不 stale；未引用任何 provider 时 503。
 - 发现日志按 provider 限速：60s 内最多一条，被压掉的条数在下一条里汇总；发现指标（最后成功时间/失败次数/模型数）还没做。
 
 ---

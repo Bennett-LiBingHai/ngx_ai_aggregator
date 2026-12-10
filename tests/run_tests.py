@@ -393,6 +393,19 @@ http {{
         models_json_path 'data[].id';
         models_auto_expose on;
     }}
+
+    ai_upstream stale_mock {{
+        addr    http://127.0.0.1:{mock_port};
+        format  openai;
+        key_ref mock_key;
+        weight  1;
+
+        models_discovery on;
+        models_path      /v1/models;
+        models_json_path 'data[].id';
+        models_refresh_interval 0;
+        models_stale_ttl 100ms;
+    }}
 {tls_upstreams}
     server {{
         listen 127.0.0.1:{nginx_port};
@@ -424,6 +437,13 @@ http {{
             ai_aggregator_upstreams expose_mock;
             client_max_body_size    8m;
         }}
+
+        location /stale/ {{
+            ai_aggregator           on;
+            ai_aggregator_prefix    /stale/v1/;
+            ai_aggregator_upstreams stale_mock;
+            client_max_body_size    8m;
+        }}
 {tls_locations}
         location = /health {{
             ai_aggregator           on;
@@ -453,6 +473,41 @@ http {{
             ai_aggregator_health    off;
             ai_aggregator_admin     on;
             ai_aggregator_upstreams mock;
+        }}
+    }}
+
+    server {{
+        listen 127.0.0.1:{nginx_port};
+        server_name stale.test;
+
+        location = /healthz {{
+            ai_aggregator           on;
+            ai_aggregator_api       off;
+            ai_aggregator_health    on;
+            ai_aggregator_upstreams stale_mock;
+        }}
+    }}
+
+    server {{
+        listen 127.0.0.1:{nginx_port};
+        server_name lonely.test;
+
+        location = /healthz {{
+            ai_aggregator           on;
+            ai_aggregator_api       off;
+            ai_aggregator_health    on;
+        }}
+    }}
+
+    server {{
+        listen 127.0.0.1:{nginx_port};
+        server_name eject.test;
+
+        location = /healthz {{
+            ai_aggregator           on;
+            ai_aggregator_api       off;
+            ai_aggregator_health    on;
+            ai_aggregator_upstreams bad_mock;
         }}
     }}
 }}
@@ -868,7 +923,19 @@ class SkeletonTests(unittest.TestCase):
     def test_healthz(self):
         status, _, raw = http_request("GET", "/healthz")
         self.assertEqual(status, 200, raw)
-        self.assertTrue(json.loads(raw)["ready"])
+
+        obj = json.loads(raw)
+        self.assertTrue(obj["ready"])
+        self.assertGreaterEqual(obj["providers"]["available"], 1)
+
+    def test_healthz_503_without_upstreams(self):
+        status, _, raw = http_request(
+            "GET", "/healthz", headers={"Host": "lonely.test"})
+        self.assertEqual(status, 503, raw)
+
+        obj = json.loads(raw)
+        self.assertFalse(obj["ready"])
+        self.assertEqual(obj["providers"]["total"], 0)
 
     def test_head_health(self):
         status, _, raw = http_request("HEAD", "/health")
@@ -1193,6 +1260,12 @@ class EjectionTests(FeatureTest):
             self.assertEqual(status, 200, raw)
             self.assertEqual(header_value(headers, "X-AI-Upstream"), "mock")
 
+        # 唯一的 provider 处于摘除期 → readiness 应为 503
+        status, _, raw = http_request(
+            "GET", "/healthz", headers={"Host": "eject.test"})
+        self.assertEqual(status, 503, raw)
+        self.assertFalse(json.loads(raw)["ready"])
+
 
 class DiscoveryTests(FeatureTest):
     """自动发现：共享快照填充后，发现模型可路由但默认不对外列出。"""
@@ -1273,6 +1346,37 @@ class DiscoveryTests(FeatureTest):
             "GET", "/expose/v1/models/discovered-model")
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw)["id"], "discovered-model")
+
+    def _wait_stale_discovered(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        raw = b""
+
+        while time.monotonic() < deadline:
+            status, _, raw = http_request(
+                "POST", "/stale/v1/chat/completions",
+                {"model": "discovered-model", "messages": []},
+            )
+            if status == 200:
+                return
+
+            time.sleep(0.2)
+
+        self.fail("discovery did not populate stale_mock: %r" % raw)
+
+    def test_healthz_503_when_snapshot_stale(self):
+        self._wait_stale_discovered()
+
+        # stale_mock 的 stale_ttl=100ms 且 refresh_interval=0，不会再有新拉取
+        time.sleep(0.5)
+
+        status, _, raw = http_request(
+            "GET", "/healthz", headers={"Host": "stale.test"})
+        self.assertEqual(status, 503, raw)
+
+        obj = json.loads(raw)
+        self.assertFalse(obj["ready"])
+        self.assertEqual(obj["providers"]["total"], 1)
+        self.assertEqual(obj["providers"]["available"], 0)
 
     def test_chunked_discovery(self):
         # chunked_mock 的 /v1/models 用 Transfer-Encoding: chunked 返回

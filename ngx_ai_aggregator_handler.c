@@ -46,6 +46,10 @@ static ngx_int_t ngx_ai_models_response(ngx_http_request_t *r,
 static ngx_int_t ngx_ai_model_response(ngx_http_request_t *r,
     ngx_ai_aggregator_loc_conf_t *alcf, ngx_str_t *id);
 
+/* 生成 /healthz 响应：统计当前 location 引用 provider 的可用数。 */
+static ngx_int_t ngx_ai_ready_response(ngx_http_request_t *r,
+    ngx_ai_aggregator_loc_conf_t *alcf);
+
 /* 判断后缀是否为允许的 POST 模型端点。 */
 static ngx_int_t ngx_ai_is_post_endpoint(ngx_str_t *suffix);
 
@@ -119,10 +123,6 @@ static const char  ngx_ai_model_item_fmt[] =
 /* /health 响应体：只表示 worker 存活，不检查上游。 */
 static const char  ngx_ai_health_body[] =
     "{\"status\":\"ok\"}\n";
-
-/* /healthz 响应体：当前恒为 ready，后续改为基于被动状态。 */
-static const char  ngx_ai_ready_body[] =
-    "{\"status\":\"ok\",\"ready\":true}\n";
 
 /* /metrics 占位响应体。 */
 static const char  ngx_ai_metrics_body[] =
@@ -205,9 +205,7 @@ ngx_ai_aggregator_handler(ngx_http_request_t *r)
     }
 
     if (alcf->health && ngx_ai_uri_eq(&r->uri, "/healthz")) {
-        return ngx_ai_send(r, NGX_HTTP_OK, &ngx_ai_json_type,
-                           ngx_ai_ready_body,
-                           sizeof(ngx_ai_ready_body) - 1);
+        return ngx_ai_ready_response(r, alcf);
     }
 
     if (alcf->metrics && ngx_ai_uri_eq(&r->uri, "/metrics")) {
@@ -620,6 +618,68 @@ ngx_ai_model_response(ngx_http_request_t *r,
     b->last_in_chain = 1;
 
     return ngx_ai_send_buf(r, NGX_HTTP_OK, &ngx_ai_json_type, b);
+}
+
+
+/*
+ * 生成 /healthz 响应。
+ *
+ * 只读被动状态：provider 可用 = 不在摘除期，且（开启发现时）快照不 stale。
+ * 当前 location 引用的 provider 至少一个可用 → 200，否则 503；
+ * 没有引用任何 provider 也返回 503。
+ */
+static ngx_int_t
+ngx_ai_ready_response(ngx_http_request_t *r,
+    ngx_ai_aggregator_loc_conf_t *alcf)
+{
+    ngx_ai_provider_t **providers;  /* 引用的 provider 数组 */
+    ngx_ai_provider_t  *p;          /* 当前 provider */
+    ngx_uint_t          total;      /* 引用总数 */
+    ngx_uint_t          available;  /* 可用数 */
+    ngx_uint_t          i;          /* 遍历下标 */
+    ngx_uint_t          ready;      /* 是否 ready */
+    ngx_buf_t          *b;          /* 响应 buffer */
+
+    providers = alcf->resolved ? alcf->resolved->elts : NULL;
+    total = alcf->resolved ? alcf->resolved->nelts : 0;
+    available = 0;
+
+    for (i = 0; i < total; i++) {
+        p = providers[i];
+
+        if (!ngx_ai_provider_available(p)) {
+            continue;
+        }
+
+        if (p->discovery
+            && ngx_ai_discovery_state(p) == NGX_AI_MODELS_STALE)
+        {
+            continue;
+        }
+
+        available++;
+    }
+
+    ready = available > 0;
+
+    b = ngx_create_temp_buf(r->pool, 256);
+    if (b == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    b->last = ngx_sprintf(b->pos,
+                          "{\"status\":\"%s\",\"ready\":%s,"
+                          "\"providers\":{\"total\":%ui,\"available\":%ui}}\n",
+                          ready ? "ok" : "unavailable",
+                          ready ? "true" : "false",
+                          total, available);
+
+    b->last_buf = 1;
+    b->last_in_chain = 1;
+
+    return ngx_ai_send_buf(r, ready ? NGX_HTTP_OK
+                                    : NGX_HTTP_SERVICE_UNAVAILABLE,
+                           &ngx_ai_json_type, b);
 }
 
 
