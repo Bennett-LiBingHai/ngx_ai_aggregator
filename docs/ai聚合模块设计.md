@@ -174,7 +174,7 @@
 | `ai_models_fetch_timeout` | 5s | v1.5 | 单次拉取中 DNS 解析、建连和读写的空闲超时：某阶段连续这么久没有进展就放弃本轮。provider 内 `models_fetch_timeout` 可覆盖 |
 | `ai_models_fetch_retries` | 2 | v1.5 | 一轮拉取失败后的额外重试次数，间隔约 1s（带最多 10% 抖动）；用尽后等下一刷新周期。0 = 不重试。provider 内 `models_fetch_retries` 可覆盖 |
 | `ai_models_fetch_max_size` | 4m | v1.5 | 单次发现整个响应的缓冲上限；超过则丢弃本轮结果并走重试逻辑。仅 http 级，provider 不可覆盖 |
-| `ai_models_stale_ttl` | 3600s | v1.5 | 预留：某 provider 距上一次成功拉取模型列表超过此时长，其共享快照即视为 stale（设计上继续用旧列表服务，只影响 `/healthz` 和指标）；当前版本尚未消费该值。provider 内 `models_stale_ttl` 可覆盖 |
+| `ai_models_stale_ttl` | 3600s | v1.5 | 某 provider 距上一次成功拉取模型列表超过此时长，其共享快照即视为 stale（继续用旧列表服务，只影响 readiness 和指标）；状态在读取时按 `last_success` 派生；0 = 不判 stale。provider 内 `models_stale_ttl` 可覆盖 |
 | `ai_models_auto_expose on\|off` | off | v1.5 | 是否把发现到的模型也列入 `/v1/models`；开启后可见集合 = 静态 alias ∪ 发现模型，按名去重。provider 内 `models_auto_expose` 可覆盖 |
 | `ai_client_key_file <path>` | — | v1.5 | 预留：内置客户端鉴权（客户端 key → 允许的 provider）的 key 文件；当前只解析路径、尚未实现鉴权，见 §6.1 |
 
@@ -205,7 +205,7 @@
 | `models_refresh_interval` | 继承 | v1.5 | 刷新周期，0 = 只拉一次；语义同全局 `ai_models_refresh_interval` |
 | `models_fetch_timeout` | 继承 | v1.5 | 单次拉取的 DNS/建连/读写空闲超时；同全局 `ai_models_fetch_timeout` |
 | `models_fetch_retries` | 继承 | v1.5 | 失败后的额外重试次数（约 1s 间隔）；同全局 `ai_models_fetch_retries` |
-| `models_stale_ttl` | 继承 | v1.5 | 快照 stale 判定阈值；当前未实现；同全局 `ai_models_stale_ttl` |
+| `models_stale_ttl` | 继承 | v1.5 | 快照 stale 判定阈值；0 = 该 provider 不判 stale；同全局 `ai_models_stale_ttl` |
 | `models_auto_expose on\|off` | 继承 | v1.5 | 该 provider 的发现模型是否进入 `/v1/models`；缺省继承全局。只影响可见集合，不影响路由与 `models_exclude` |
 | `ssl_verify on\|off` | on | v1 | 对 `https://` 上游是否校验证书；`upstream://` 不走 TLS，此项无效 |
 | `ssl_ca_file <path>` | 系统 CA | v1 | 自定义 CA（PEM）；`ssl_verify on` 且未配时用系统 CA |
@@ -257,7 +257,7 @@ openai_east     sk-yyyyyyyy
 - 拉取使用模块自带的异步 HTTP(S) 客户端（DNS + TLS/SNI + 校验 + 读超时 + abort + 响应上限），响应支持 Content-Length、connection-close 和 chunked。这是一个独立子系统，不要指望复用请求路径的代码；hostname 必须配置 http级`resolver`。
 - 共享区按 provider 存"模型列表 + 状态 + 最后成功时间"；固定 slot 数据区，写入用 seqlock，读侧无锁。**不要跨进程存指针**，名字池内联在 slot 里。
 - 响应超过 `ai_models_fetch_max_size` 直接丢弃；429 目前按普通失败重试（Retry-After 处理是收尾项）。
-- 失败保留上一次成功结果；超过 `stale_ttl` 标记 stale，但**继续服务旧列表**；stale 接入 `/healthz` 和指标是收尾项。
+- 失败保留上一次成功结果；超过 `stale_ttl` 视为 stale（读取时派生），但**继续服务旧列表**；接入 `/healthz` 和指标是收尾项。
 - 首次启动尚未成功时，回退到静态 `models`；静态也为空时，请求按"模型不存在"处理（404），直到首轮发现成功。
 - reload 时用固定 tag 注册共享区，name/size 相同则复用旧数据；不同则冷启动。
 

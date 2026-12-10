@@ -140,7 +140,7 @@ M0 + 凭据 + 静态路由 + SSE + 非流式 chunked + 加权随机/摘除 + TLS
 全绿。后续：
 
 1. `$ai_*` 变量、指标、admin 实际内容、readiness 逻辑。
-2. 发现相关收尾：stale 计入 readiness、发现日志限速/指标。
+2. 发现相关收尾：stale 计入 readiness、发现指标。
 
 可选（未排期）：同请求**连接阶段** failover（`ai_upstream_retry` /
 `ai_upstream_retry_tries`），默认 off；请求字节已发出或首字节已返回后不重试。

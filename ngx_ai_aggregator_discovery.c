@@ -12,9 +12,15 @@
 
 #include "ngx_ai_aggregator.h"
 
+#include <stdarg.h>
+
 #if (NGX_HTTP_SSL)
 #include <openssl/x509v3.h>
 #endif
+
+
+/* 同一 provider 的发现日志最小间隔（ms）；更密集的日志计数后丢弃。 */
+#define NGX_AI_DISCOVERY_LOG_INTERVAL  60000
 
 
 /* 单次发现的阶段。 */
@@ -89,6 +95,8 @@ typedef struct ngx_ai_discovery_s {
     ngx_uint_t                     phase;         /* 当前阶段：CONNECT/SSL_CONNECT/SEND/RECV */
     ngx_uint_t                     retries;       /* 本轮已重试次数，与 provider->fetch_retries 比较 */
     ngx_uint_t                     retry_pending; /* 1 = 下次 timer 是失败重试，而非普通刷新 */
+    ngx_msec_t                     log_last;      /* 上次输出发现日志的毫秒时间；0 = 尚未输出 */
+    ngx_uint_t                     log_suppressed;/* 因限速被压掉的日志条数 */
 
 #if (NGX_HTTP_SSL)
     SSL                           *ssl;        /* 当前 TLS 连接；NULL 表示明文 */
@@ -118,6 +126,10 @@ static void ngx_ai_discovery_continue(ngx_ai_discovery_t *st);
 static void ngx_ai_discovery_close(ngx_ai_discovery_t *st);
 static void ngx_ai_discovery_failed(ngx_ai_discovery_t *st);
 static void ngx_ai_discovery_succeeded(ngx_ai_discovery_t *st);
+
+/* 限速输出发现日志；被压掉的条数在下一条日志里汇总。 */
+static void ngx_ai_discovery_log(ngx_ai_discovery_t *st, ngx_uint_t level,
+    ngx_err_t err, const char *fmt, ...);
 static ngx_int_t ngx_ai_discovery_connect(ngx_ai_discovery_t *st,
     struct sockaddr *sa, socklen_t socklen, ngx_str_t *name);
 static ngx_int_t ngx_ai_discovery_build_request(ngx_ai_discovery_t *st);
@@ -272,9 +284,9 @@ ngx_ai_discovery_event_handler(ngx_event_t *ev)
     st = c->data;
 
     if (ev->timedout) {
-        ngx_log_error(NGX_LOG_WARN, st->log, 0,
-                      "ai_aggregator: discovery timeout for \"%V\"",
-                      &st->provider->name);
+        ngx_ai_discovery_log(st, NGX_LOG_WARN, 0,
+                             "ai_aggregator: discovery timeout for \"%V\"",
+                             &st->provider->name);
         ngx_ai_discovery_failed(st);
         return;
     }
@@ -350,7 +362,6 @@ ngx_ai_discovery_start(ngx_ai_discovery_t *st)
 
     now = ngx_current_msec;
     slot->last_attempt = now;
-    slot->state = 0; /* INIT/未知，成功后再置 1 */
 
     if (st->tmp_pool != NULL) {
         ngx_destroy_pool(st->tmp_pool);
@@ -407,9 +418,9 @@ ngx_ai_discovery_start(ngx_ai_discovery_t *st)
     }
 
     if (amcf->resolver == NULL) {
-        ngx_log_error(NGX_LOG_WARN, st->log, 0,
-                      "ai_aggregator: models_discovery for \"%V\" has no "
-                      "http-level resolver", &p->name);
+        ngx_ai_discovery_log(st, NGX_LOG_WARN, 0,
+                             "ai_aggregator: models_discovery for \"%V\" has "
+                             "no http-level resolver", &p->name);
         ngx_ai_discovery_failed(st);
         return;
     }
@@ -422,9 +433,10 @@ ngx_ai_discovery_start(ngx_ai_discovery_t *st)
 
     if (st->resolve == NGX_NO_RESOLVER) {
         st->resolve = NULL;
-        ngx_log_error(NGX_LOG_WARN, st->log, 0,
-                      "ai_aggregator: models_discovery for \"%V\" has an "
-                      "unusable resolver (no nameserver configured)", &p->name);
+        ngx_ai_discovery_log(st, NGX_LOG_WARN, 0,
+                             "ai_aggregator: models_discovery for \"%V\" has "
+                             "an unusable resolver (no nameserver configured)",
+                             &p->name);
         ngx_ai_discovery_failed(st);
         return;
     }
@@ -697,10 +709,10 @@ ngx_ai_discovery_continue(ngx_ai_discovery_t *st)
                 if (st->provider->ssl_verify
                     && ngx_ai_discovery_ssl_verify_host(st) != NGX_OK)
                 {
-                    ngx_log_error(NGX_LOG_ERR, st->log, 0,
-                                  "ai_aggregator: discovery TLS certificate "
-                                  "does not match for \"%V\"",
-                                  &st->provider->name);
+                    ngx_ai_discovery_log(st, NGX_LOG_ERR, 0,
+                                         "ai_aggregator: discovery TLS "
+                                         "certificate does not match for "
+                                         "\"%V\"", &st->provider->name);
                     ngx_ai_discovery_failed(st);
                     return;
                 }
@@ -723,11 +735,11 @@ ngx_ai_discovery_continue(ngx_ai_discovery_t *st)
                 e = ERR_peek_last_error();
                 ERR_error_string_n(e, buf, sizeof(buf));
 
-                ngx_log_error(NGX_LOG_ERR, st->log, 0,
-                              "ai_aggregator: discovery TLS handshake failed "
-                              "for \"%V\": ssl_err=%d verify=%ld err=%s",
-                              &st->provider->name, err,
-                              SSL_get_verify_result(st->ssl), buf);
+                ngx_ai_discovery_log(st, NGX_LOG_ERR, 0,
+                                     "ai_aggregator: discovery TLS handshake "
+                                     "failed for \"%V\": ssl_err=%d verify=%ld "
+                                     "err=%s", &st->provider->name, err,
+                                     SSL_get_verify_result(st->ssl), buf);
 
                 ERR_clear_error();
             }
@@ -791,9 +803,10 @@ ngx_ai_discovery_continue(ngx_ai_discovery_t *st)
 
         case NGX_AI_DISC_RECV:
             if (st->response_len >= st->response_cap) {
-                ngx_log_error(NGX_LOG_WARN, st->log, 0,
-                              "ai_aggregator: discovery response too large "
-                              "for \"%V\"", &st->provider->name);
+                ngx_ai_discovery_log(st, NGX_LOG_WARN, 0,
+                                     "ai_aggregator: discovery response too "
+                                     "large for \"%V\"",
+                                     &st->provider->name);
                 ngx_ai_discovery_failed(st);
                 return;
             }
@@ -1052,9 +1065,9 @@ ngx_ai_discovery_parse_headers(ngx_ai_discovery_t *st)
     status = (data[9] - '0') * 100 + (data[10] - '0') * 10 + (data[11] - '0');
 
     if (status < 200 || status >= 300) {
-        ngx_log_error(NGX_LOG_WARN, st->log, 0,
-                      "ai_aggregator: discovery \"%V\" returned %i",
-                      &st->provider->name, status);
+        ngx_ai_discovery_log(st, NGX_LOG_WARN, 0,
+                             "ai_aggregator: discovery \"%V\" returned %i",
+                             &st->provider->name, status);
         return NGX_ERROR;
     }
 
@@ -1769,9 +1782,9 @@ ngx_ai_discovery_succeeded(ngx_ai_discovery_t *st)
         }
 
         if (ngx_ai_discovery_parse_models(st, &models) != NGX_OK) {
-            ngx_log_error(NGX_LOG_WARN, st->log, 0,
-                          "ai_aggregator: invalid discovery JSON for \"%V\"",
-                          &p->name);
+            ngx_ai_discovery_log(st, NGX_LOG_WARN, 0,
+                                 "ai_aggregator: invalid discovery JSON for "
+                                 "\"%V\"", &p->name);
             ngx_ai_discovery_failed(st);
             return;
         }
@@ -1792,15 +1805,15 @@ ngx_ai_discovery_succeeded(ngx_ai_discovery_t *st)
     slot->data_len = models.len;
     slot->last_success = now;
     slot->last_attempt = now;
-    slot->state = 1;
+    slot->state = NGX_AI_MODELS_OK;
 
     ngx_memory_barrier();
     slot->seq++;
 
     if (models.truncated) {
-        ngx_log_error(NGX_LOG_WARN, st->log, 0,
-                      "ai_aggregator: discovery models truncated for \"%V\"",
-                      &p->name);
+        ngx_ai_discovery_log(st, NGX_LOG_WARN, 0,
+                             "ai_aggregator: discovery models truncated for "
+                             "\"%V\"", &p->name);
     }
 
     ngx_ai_discovery_close(st);
@@ -1821,7 +1834,7 @@ ngx_ai_discovery_failed(ngx_ai_discovery_t *st)
         slot->last_attempt = ngx_current_msec;
 
         if (slot->last_success == 0) {
-            slot->state = 3;
+            slot->state = NGX_AI_MODELS_FAIL;
         }
     }
 
@@ -1902,4 +1915,88 @@ ngx_ai_disc_glob(const u_char *pat, size_t plen, const u_char *s, size_t slen)
     }
 
     return pi == plen;
+}
+
+
+/*
+ * 限速输出发现日志。
+ *
+ * 同一 provider 每 NGX_AI_DISCOVERY_LOG_INTERVAL 最多输出一条；被压掉的
+ * 条数累积到下一次输出时一并汇报。st 是 worker 私有状态，无需加锁。
+ */
+static void
+ngx_ai_discovery_log(ngx_ai_discovery_t *st, ngx_uint_t level,
+    ngx_err_t err, const char *fmt, ...)
+{
+    u_char      msg[1024];  /* 格式化后的消息 */
+    u_char     *last;       /* 写指针 */
+    va_list     args;       /* 可变参数 */
+    ngx_msec_t  now;        /* 当前毫秒时间 */
+    ngx_uint_t  suppressed; /* 上次输出后压掉的条数 */
+
+    now = ngx_current_msec;
+
+    if (st->log_last != 0
+        && (ngx_msec_int_t) (now - st->log_last)
+           < (ngx_msec_int_t) NGX_AI_DISCOVERY_LOG_INTERVAL)
+    {
+        st->log_suppressed++;
+        return;
+    }
+
+    suppressed = st->log_suppressed;
+    st->log_suppressed = 0;
+    st->log_last = now;
+
+    if (suppressed > 0) {
+        ngx_log_error(level, st->log, 0,
+                      "ai_aggregator: discovery: %ui message(s) suppressed "
+                      "for \"%V\"", suppressed, &st->provider->name);
+    }
+
+    va_start(args, fmt);
+    last = ngx_vslprintf(msg, msg + sizeof(msg) - 1, fmt, args);
+    va_end(args);
+
+    *last = '\0';
+
+    ngx_log_error(level, st->log, err, "%s", msg);
+}
+
+
+/*
+ * 返回发现快照的派生状态。
+ *
+ * slot->state 只记录写入侧结论（INIT/OK/FAIL）；STALE 由读取侧按
+ * last_success 与 stale_ttl 判定，这样即使 refresh_interval 很长或为 0，
+ * 状态也能随时间演进。stale_ttl 为 0 表示不判 stale。
+ */
+ngx_uint_t
+ngx_ai_discovery_state(ngx_ai_provider_t *p)
+{
+    ngx_ai_models_slot_t  *slot;  /* provider 的快照 slot */
+    ngx_msec_t             now;   /* 当前毫秒时间 */
+
+    slot = p->models_slot;
+
+    if (slot == NULL) {
+        return NGX_AI_MODELS_INIT;
+    }
+
+    if (slot->last_success == 0) {
+        return (slot->state == NGX_AI_MODELS_FAIL)
+               ? NGX_AI_MODELS_FAIL : NGX_AI_MODELS_INIT;
+    }
+
+    if (p->stale_ttl > 0) {
+        now = ngx_current_msec;
+
+        if ((ngx_msec_int_t) (now - (ngx_msec_t) slot->last_success)
+            > (ngx_msec_int_t) p->stale_ttl)
+        {
+            return NGX_AI_MODELS_STALE;
+        }
+    }
+
+    return NGX_AI_MODELS_OK;
 }

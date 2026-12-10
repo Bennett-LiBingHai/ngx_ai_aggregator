@@ -59,7 +59,7 @@ typedef struct {
   ngx_atomic_t last_attempt; /* 最近一次尝试时间（ms） */
   ngx_atomic_t count;        /* 模型数量 */
   ngx_atomic_t data_len;     /* 名字池字节数 */
-  ngx_atomic_t state;        /* 0=INIT 1=OK 2=STALE 3=FAIL */
+  ngx_atomic_t state; /* 写入侧状态：INIT/OK/FAIL；STALE 由读取侧派生 */
 } ngx_ai_models_slot_t;
 
 /* 自动发现共享区头部；后面紧跟 nproviders 个固定大小 slot。 */
@@ -71,6 +71,12 @@ typedef struct {
   uint32_t slot_size; /* 每个 provider slot 的字节数 */
   uint32_t reserved[2];
 } ngx_ai_models_hdr_t;
+
+/* 发现快照的派生状态：/healthz、指标、admin 共用。 */
+#define NGX_AI_MODELS_INIT  0 /* 尚未成功拉取 */
+#define NGX_AI_MODELS_OK    1 /* 最近一次拉取成功且未超过 stale_ttl */
+#define NGX_AI_MODELS_STALE 2 /* 有成功快照，但已超过 stale_ttl */
+#define NGX_AI_MODELS_FAIL  3 /* 尝试过但从未成功 */
 
 /* 静态模型声明：alias[=real]。 */
 typedef struct {
@@ -228,6 +234,12 @@ typedef struct {
 /* 解析请求体顶层的 model/stream；JSON 非法返回 NGX_ERROR。 */
 ngx_int_t ngx_ai_json_parse_request(u_char *data, size_t len,
                                     ngx_ai_json_req_t *out);
+
+/*
+ * 返回 provider 发现快照的派生状态（NGX_AI_MODELS_*）。
+ * 读时按 last_success 与 stale_ttl 判定 STALE；stale_ttl 为 0 表示不判 stale。
+ */
+ngx_uint_t ngx_ai_discovery_state(ngx_ai_provider_t *p);
 
 /* 本模块的 ngx_module_t 定义，见 module.c。 */
 extern ngx_module_t ngx_ai_aggregator_module;
