@@ -339,7 +339,7 @@ http {{
     ai_upstream_max_fails   2;
     ai_upstream_fail_timeout 10s;
 
-    ai_models_cache_zone     ai_models 1m;
+    ai_models_cache_zone     ai_models;
 
     ai_upstream mock {{
         addr    http://127.0.0.1:{mock_port};
@@ -480,6 +480,7 @@ http {{
 def run_nginx_test(name, config_text):
     path = Path(WORKDIR) / ("check-%s.conf" % name)
     path.write_text(config_text)
+    (Path(WORKDIR) / "logs").mkdir(exist_ok=True)
     return subprocess.run(
         [NGINX_BIN, "-t", "-p", str(WORKDIR) + "/", "-c", str(path)],
         capture_output=True, text=True, timeout=30,
@@ -724,6 +725,35 @@ class ConfigValidationTests(unittest.TestCase):
             "ai_upstream p { addr http://127.0.0.1:1; format openai; "
             "models_discovery on; }" + self.server,
             "ai_models_cache_zone",
+        )
+
+    def test_models_cache_zone_default_size(self):
+        result = run_nginx_test(
+            "zone-default",
+            _bad_config(
+                "ai_models_cache_zone z;"
+                "ai_upstream p { addr http://127.0.0.1:1; format openai; "
+                "models_discovery on; }" + self.server))
+        output = (result.stdout or "") + (result.stderr or "")
+        self.assertEqual(result.returncode, 0, output)
+
+    def test_models_cache_zone_explicit_size(self):
+        result = run_nginx_test(
+            "zone-explicit",
+            _bad_config(
+                "ai_models_cache_zone z 2m;"
+                "ai_upstream p { addr http://127.0.0.1:1; format openai; "
+                "models_discovery on; }" + self.server))
+        output = (result.stdout or "") + (result.stderr or "")
+        self.assertEqual(result.returncode, 0, output)
+
+    def test_models_cache_zone_invalid_size(self):
+        self.assert_bad(
+            "zone-bad-size",
+            "ai_models_cache_zone z nope;"
+            "ai_upstream p { addr http://127.0.0.1:1; format openai; "
+            "models_discovery on; }" + self.server,
+            "invalid size",
         )
 
     def test_bad_prefix(self):

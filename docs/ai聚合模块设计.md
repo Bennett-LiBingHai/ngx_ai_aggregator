@@ -168,7 +168,7 @@
 | `ai_upstream_max_response` | 64m | v1 | 上游非流式响应上限，超过 → 502 |
 | `ai_request_max_json` | 8m | v1 | 模块愿意解析的请求体上限；实际还须通过 core 的 `client_max_body_size`（默认 1m），见 §九 |
 | `ai_usage_tracking on\|off` | off | v1 | 是否解析响应 usage（有 CPU 成本） |
-| `ai_models_cache_zone <name> <size>` | — | v1.5 | 模型自动发现的共享内存空间，auto 发现必配 |
+| `ai_models_cache_zone <name> [size]` | size=1m | v1.5 | 模型自动发现的共享内存空间，auto 发现必配；省略 size 用默认 1m，显式值不得小于按 provider 数计算的元数据下限 |
 | `ai_models_discovery on\|off` | off | v1.5 | 自动发现总开关（全局默认）：on 时各 provider 周期性拉取上游模型列表写入共享区，供选路使用；provider 内的 `models_discovery` 可单独覆盖。开启必须配 `ai_models_cache_zone`，且 provider 地址必须是裸 http(s)（不能是 `upstream://`） |
 | `ai_models_refresh_interval` | 300s | v1.5 | 两轮成功拉取之间的间隔；0 = 启动后只拉一次、之后不再刷新。provider 内 `models_refresh_interval` 可覆盖 |
 | `ai_models_fetch_timeout` | 5s | v1.5 | 单次拉取中 DNS 解析、建连和读写的空闲超时：某阶段连续这么久没有进展就放弃本轮。provider 内 `models_fetch_timeout` 可覆盖 |
@@ -254,7 +254,7 @@ openai_east     sk-yyyyyyyy
 
 - **每个 worker 都注册 timer**（首次 0..1s jitter，之后按 refresh_interval），共享区的 `inflight` 原子标志用 `ngx_atomic_cmp_set` 决定谁去拉；不用互斥锁。只让"首个 worker"注册 timer 的话，该 worker 退出后就再没人刷新。
 - **没有跨 I/O 的锁**：拉取期间只置 `inflight`，完成/失败后释放；写回用 seqlock。
-- 拉取使用模块自带的异步 HTTP(S) 客户端（DNS + TLS/SNI + 校验 + 读超时 + abort + 响应上限），响应支持 Content-Length、connection-close 和 chunked。这是一个独立子系统，不要指望复用请求路径的代码；hostname 必须配置 `resolver`。
+- 拉取使用模块自带的异步 HTTP(S) 客户端（DNS + TLS/SNI + 校验 + 读超时 + abort + 响应上限），响应支持 Content-Length、connection-close 和 chunked。这是一个独立子系统，不要指望复用请求路径的代码；hostname 必须配置 http级`resolver`。
 - 共享区按 provider 存"模型列表 + 状态 + 最后成功时间"；固定 slot 数据区，写入用 seqlock，读侧无锁。**不要跨进程存指针**，名字池内联在 slot 里。
 - 响应超过 `ai_models_fetch_max_size` 直接丢弃；429 目前按普通失败重试（Retry-After 处理是收尾项）。
 - 失败保留上一次成功结果；超过 `stale_ttl` 标记 stale，但**继续服务旧列表**；stale 接入 `/healthz` 和指标是收尾项。

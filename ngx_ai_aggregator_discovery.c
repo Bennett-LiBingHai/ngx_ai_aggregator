@@ -184,6 +184,8 @@ ngx_ai_discovery_init(ngx_cycle_t *cycle)
         st->timer.data = st;
         st->timer.handler = ngx_ai_discovery_timer_handler;
         st->timer.log = cycle->log;
+        /* 周期 timer 不标 cancelable 会让优雅退出的旧 worker 等满一个刷新周期 */
+        st->timer.cancelable = 1;
 
         /* 首次拉取加 0..1s jitter，避免所有 worker 同时打上游 */
         delay = (ngx_msec_t) (ngx_random() % 1000);
@@ -405,6 +407,9 @@ ngx_ai_discovery_start(ngx_ai_discovery_t *st)
     }
 
     if (amcf->resolver == NULL) {
+        ngx_log_error(NGX_LOG_WARN, st->log, 0,
+                      "ai_aggregator: models_discovery for \"%V\" has no "
+                      "http-level resolver", &p->name);
         ngx_ai_discovery_failed(st);
         return;
     }
@@ -417,6 +422,9 @@ ngx_ai_discovery_start(ngx_ai_discovery_t *st)
 
     if (st->resolve == NGX_NO_RESOLVER) {
         st->resolve = NULL;
+        ngx_log_error(NGX_LOG_WARN, st->log, 0,
+                      "ai_aggregator: models_discovery for \"%V\" has an "
+                      "unusable resolver (no nameserver configured)", &p->name);
         ngx_ai_discovery_failed(st);
         return;
     }
@@ -451,6 +459,17 @@ ngx_ai_discovery_resolve_handler(ngx_resolver_ctx_t *ctx)
     /* 复制第一个地址；ctx 结束后 addrs 会释放 */
     st->addr_socklen = ctx->addrs[0].socklen;
     ngx_memcpy(&st->addr_storage, ctx->addrs[0].sockaddr, st->addr_socklen);
+
+    /* resolver 返回的地址不带端口，补上 provider 配置的端口 */
+    if (st->addr_storage.sockaddr.sa_family == AF_INET) {
+        st->addr_storage.sockaddr_in.sin_port
+            = htons(st->provider->url.port);
+
+    } else if (st->addr_storage.sockaddr.sa_family == AF_INET6) {
+        st->addr_storage.sockaddr_in6.sin6_port
+            = htons(st->provider->url.port);
+    }
+
     st->addr_name = ctx->addrs[0].name;
 
     ngx_resolve_name_done(ctx);

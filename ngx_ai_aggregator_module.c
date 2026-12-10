@@ -21,6 +21,10 @@
 #include "ngx_ai_aggregator.h"
 
 
+/* ai_models_cache_zone 省略容量时的默认共享区大小。 */
+#define NGX_AI_MODELS_ZONE_DEFAULT_SIZE  (1024 * 1024)
+
+
 /* 创建 http 级主配置（provider 数组 + 全局默认值）。 */
 static void *ngx_ai_aggregator_create_main_conf(ngx_conf_t *cf);
 
@@ -44,7 +48,7 @@ static void ngx_ai_aggregator_exit_process(ngx_cycle_t *cycle);
 static char *ngx_ai_aggregator_upstreams(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 
-/* 解析 ai_models_cache_zone <name> <size>：只保存，骨架不注册共享区。 */
+/* 解析 ai_models_cache_zone <name> [size]；省略 size 时用默认容量。 */
 static char *ngx_ai_aggregator_models_cache_zone(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 
@@ -196,7 +200,7 @@ static ngx_command_t  ngx_ai_aggregator_commands[] = {
       NULL },
 
     { ngx_string("ai_models_cache_zone"),
-      NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE2,
+      NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE12,
       ngx_ai_aggregator_models_cache_zone,
       NGX_HTTP_MAIN_CONF_OFFSET,
       0,
@@ -834,10 +838,18 @@ ngx_ai_aggregator_init_main_conf(ngx_conf_t *cf, void *conf)
                 return NGX_CONF_ERROR;
             }
 
-            if (p->url.naddrs == 0 && amcf->resolver == NULL) {
+            /*
+             * nginx 为 http 级 clcf 造过一个空占位 resolver（connections 为
+             * 0 个）以便 server 继承；它不可用，等同于没配置。
+             */
+            if (p->url.naddrs == 0
+                && (amcf->resolver == NULL
+                    || amcf->resolver->connections.nelts == 0))
+            {
                 ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                    "ai_upstream \"%V\": models_discovery with "
-                                   "hostname requires resolver", &p->name);
+                                   "hostname requires a resolver defined at "
+                                   "http level", &p->name);
                 return NGX_CONF_ERROR;
             }
         }
@@ -878,9 +890,10 @@ ngx_ai_aggregator_init_main_conf(ngx_conf_t *cf, void *conf)
 
     /* 自动发现共享区：按配置的 ai_models_cache_zone 注册 */
     if (discovery_enabled) {
-        size_t  min_size;  /* 至少容纳每个 provider 的 slot 元数据 + 少量名字 */
+        size_t  min_size;  /* 至少容纳 slab pool 头部 + slot 元数据 + 少量名字 */
 
-        min_size = sizeof(ngx_ai_models_hdr_t)
+        min_size = ngx_align(sizeof(ngx_slab_pool_t), 16)
+                   + sizeof(ngx_ai_models_hdr_t)
                    + amcf->providers->nelts
                      * (sizeof(ngx_ai_models_slot_t) + 128);
 
@@ -911,7 +924,8 @@ ngx_ai_aggregator_init_main_conf(ngx_conf_t *cf, void *conf)
         ngx_str_t  name = ngx_string("ai_aggregator_eject");
 
         amcf->eject_shm = ngx_shared_memory_add(cf, &name,
-                                                sizeof(ngx_ai_eject_sh_t),
+                                                ngx_align(sizeof(ngx_slab_pool_t), 16)
+                                                + sizeof(ngx_ai_eject_sh_t),
                                                 &ngx_ai_aggregator_module);
         if (amcf->eject_shm == NULL) {
             return NGX_CONF_ERROR;
@@ -1140,11 +1154,9 @@ ngx_ai_aggregator_upstreams(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 
 /*
- * 解析 ai_models_cache_zone <name> <size>。
+ * 解析 ai_models_cache_zone <name> [size]。
  * cf/cmd/conf 分别为配置上下文、当前指令、main conf。
- *
- * 骨架阶段只记录名字和大小，不真正注册共享区；自动发现实现后再改为
- * ngx_shared_memory_add() + zone init。
+ * 省略 size 时用 NGX_AI_MODELS_ZONE_DEFAULT_SIZE；显式值仍需校验。
  */
 static char *
 ngx_ai_aggregator_models_cache_zone(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -1152,7 +1164,7 @@ ngx_ai_aggregator_models_cache_zone(ngx_conf_t *cf, ngx_command_t *cmd,
 {
     ngx_ai_aggregator_main_conf_t  *amcf = conf;  /* http 级主配置 */
 
-    ngx_str_t  *value;  /* 指令参数：value[1]=名字，value[2]=大小 */
+    ngx_str_t  *value;  /* 指令参数：value[1]=名字，value[2]=大小（可选） */
     ssize_t     size;   /* ngx_parse_size 的解析结果 */
 
     value = cf->args->elts;
@@ -1161,9 +1173,14 @@ ngx_ai_aggregator_models_cache_zone(ngx_conf_t *cf, ngx_command_t *cmd,
         return "is duplicate";
     }
 
-    size = ngx_parse_size(&value[2]);
-    if (size == NGX_ERROR || size <= 0) {
-        return "invalid size";
+    if (cf->args->nelts == 2) {
+        size = NGX_AI_MODELS_ZONE_DEFAULT_SIZE;
+
+    } else {
+        size = ngx_parse_size(&value[2]);
+        if (size == NGX_ERROR || size <= 0) {
+            return "invalid size";
+        }
     }
 
     amcf->zone_name = value[1];
@@ -1958,12 +1975,19 @@ ngx_ai_models_zone_init(ngx_shm_zone_t *shm_zone, void *data)
     ngx_ai_models_slot_t          *slot;
     ngx_ai_provider_t            **pp;
     u_char                        *base;
-    size_t                         avail, slot_size;
+    size_t                         avail, slot_size, pool_hdr;
     ngx_uint_t                     i, n;
     uint64_t                       sig;
 
     amcf = shm_zone->data;
-    hdr = (ngx_ai_models_hdr_t *) shm_zone->shm.addr;
+
+    /*
+     * 共享区头部是 nginx 的 ngx_slab_pool_t（含互斥量）。
+     * worker 退出时 master 会对每个 zone 的 sp->mutex 做 force_unlock，
+     * 这里必须保留它，不能清零。
+     */
+    pool_hdr = ngx_align(sizeof(ngx_slab_pool_t), 16);
+    hdr = (ngx_ai_models_hdr_t *) ((u_char *) shm_zone->shm.addr + pool_hdr);
     n = amcf->providers->nelts;
 
     if (n == 0) {
@@ -1971,13 +1995,13 @@ ngx_ai_models_zone_init(ngx_shm_zone_t *shm_zone, void *data)
         return NGX_OK;
     }
 
-    if (shm_zone->shm.size <= sizeof(ngx_ai_models_hdr_t)) {
+    if (shm_zone->shm.size <= pool_hdr + sizeof(ngx_ai_models_hdr_t)) {
         ngx_log_error(NGX_LOG_EMERG, shm_zone->shm.log, 0,
                       "ai_aggregator: models shared zone is too small");
         return NGX_ERROR;
     }
 
-    avail = shm_zone->shm.size - sizeof(ngx_ai_models_hdr_t);
+    avail = shm_zone->shm.size - pool_hdr - sizeof(ngx_ai_models_hdr_t);
     slot_size = (avail / n) & ~(size_t) 15;
 
     if (slot_size < sizeof(ngx_ai_models_slot_t) + 64) {
@@ -1992,7 +2016,7 @@ ngx_ai_models_zone_init(ngx_shm_zone_t *shm_zone, void *data)
         || hdr->version != NGX_AI_MODELS_VERSION
         || hdr->signature != sig)
     {
-        ngx_memzero(hdr, shm_zone->shm.size);
+        ngx_memzero(hdr, shm_zone->shm.size - pool_hdr);
         hdr->magic = NGX_AI_MODELS_MAGIC;
         hdr->version = NGX_AI_MODELS_VERSION;
         hdr->signature = sig;
@@ -2070,11 +2094,15 @@ ngx_ai_eject_zone_init(ngx_shm_zone_t *shm_zone, void *data)
     ngx_ai_provider_t            **pp;    /* providers 数组首元素 */
     ngx_uint_t                     i;     /* provider 下标 */
     uint64_t                       sig;   /* provider 签名 */
+    size_t                         pool_hdr; /* 保留的 slab pool 头部 */
 
     amcf = shm_zone->data;
-    sh = (ngx_ai_eject_sh_t *) shm_zone->shm.addr;
 
-    if (shm_zone->shm.size < sizeof(ngx_ai_eject_sh_t)) {
+    /* 同 models zone：保留 ngx_slab_pool_t 头部（含互斥量） */
+    pool_hdr = ngx_align(sizeof(ngx_slab_pool_t), 16);
+    sh = (ngx_ai_eject_sh_t *) ((u_char *) shm_zone->shm.addr + pool_hdr);
+
+    if (shm_zone->shm.size < pool_hdr + sizeof(ngx_ai_eject_sh_t)) {
         ngx_log_error(NGX_LOG_EMERG, shm_zone->shm.log, 0,
                       "ai_aggregator: eject shared zone is too small");
         return NGX_ERROR;
@@ -2086,7 +2114,7 @@ ngx_ai_eject_zone_init(ngx_shm_zone_t *shm_zone, void *data)
         || sh->version != NGX_AI_EJECT_VERSION
         || sh->signature != sig)
     {
-        ngx_memzero(sh, shm_zone->shm.size);
+        ngx_memzero(sh, shm_zone->shm.size - pool_hdr);
         sh->magic = NGX_AI_EJECT_MAGIC;
         sh->version = NGX_AI_EJECT_VERSION;
         sh->signature = sig;
