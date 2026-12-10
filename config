@@ -14,6 +14,7 @@ ngx_module_srcs="$ngx_addon_dir/ngx_ai_aggregator_module.c \
                   $ngx_addon_dir/ngx_ai_aggregator_discovery.c \
                   $ngx_addon_dir/ngx_ai_aggregator_handler.c \
                   $ngx_addon_dir/ngx_ai_aggregator_json.c \
+                  $ngx_addon_dir/ngx_ai_aggregator_metrics.c \
                   $ngx_addon_dir/ngx_ai_aggregator_upstream.c"
 
 # 额外的头文件搜索路径（当前没有）

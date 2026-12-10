@@ -1257,6 +1257,7 @@ ngx_ai_upstream_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
     ngx_ai_aggregator_ctx_t  *ctx;    /* 请求上下文，带选中的 provider */
     ngx_http_upstream_t      *u;      /* core upstream 对象 */
     ngx_int_t                 status; /* 上游响应状态；0 表示没拿到头 */
+    ngx_uint_t                code;   /* 指标里记录的最终状态码 */
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "ai_aggregator upstream finalize: %i", rc);
@@ -1267,13 +1268,35 @@ ngx_ai_upstream_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
         return;
     }
 
-    /* 客户端主动断开不归咎上游 */
+    u = r->upstream;
+    status = (u && u->state) ? (ngx_int_t) u->state->status : 0;
+
+    /* 客户端主动断开不归咎上游；仍按 499 记一次指标 */
     if (rc == NGX_HTTP_CLIENT_CLOSED_REQUEST || r->connection->error) {
+        ngx_ai_metrics_request(ctx->provider,
+                               NGX_HTTP_CLIENT_CLOSED_REQUEST,
+                               ctx->streaming);
         return;
     }
 
-    u = r->upstream;
-    status = (u && u->state) ? (ngx_int_t) u->state->status : 0;
+    /* 指标：最终状态码、上游请求数、耗时 */
+    if (status > 0) {
+        code = (ngx_uint_t) status;
+
+    } else if (rc >= 100 && rc < 600) {
+        code = (ngx_uint_t) rc;
+
+    } else {
+        code = NGX_HTTP_BAD_GATEWAY;
+    }
+
+    ngx_ai_metrics_request(ctx->provider, code, ctx->streaming);
+    ngx_ai_metrics_upstream(ctx->provider, code);
+
+    if (u != NULL && u->state != NULL && u->state->response_time > 0) {
+        ngx_ai_metrics_duration(ctx->provider,
+                                (ngx_msec_t) u->state->response_time);
+    }
 
     /* 上游明确返回 502/503/504 视为失败 */
     if (status == NGX_HTTP_BAD_GATEWAY

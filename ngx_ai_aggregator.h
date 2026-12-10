@@ -241,6 +241,17 @@ ngx_int_t ngx_ai_json_parse_request(u_char *data, size_t len,
  */
 ngx_uint_t ngx_ai_discovery_state(ngx_ai_provider_t *p);
 
+/*
+ * 指标子系统（ngx_ai_aggregator_metrics.c）。
+ * init_process 里分配每 worker 计数区；发送/转发路径记录；/metrics 渲染。
+ */
+void ngx_ai_metrics_init(ngx_cycle_t *cycle);
+void ngx_ai_metrics_request(ngx_ai_provider_t *p, ngx_uint_t code,
+    ngx_uint_t stream);
+void ngx_ai_metrics_upstream(ngx_ai_provider_t *p, ngx_uint_t code);
+void ngx_ai_metrics_duration(ngx_ai_provider_t *p, ngx_msec_t ms);
+ngx_buf_t *ngx_ai_metrics_render(ngx_http_request_t *r);
+
 /* 本模块的 ngx_module_t 定义，见 module.c。 */
 extern ngx_module_t ngx_ai_aggregator_module;
 

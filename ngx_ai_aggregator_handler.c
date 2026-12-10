@@ -124,10 +124,6 @@ static const char  ngx_ai_model_item_fmt[] =
 static const char  ngx_ai_health_body[] =
     "{\"status\":\"ok\"}\n";
 
-/* /metrics 占位响应体。 */
-static const char  ngx_ai_metrics_body[] =
-    "# ai_aggregator skeleton\n";
-
 /* /admin 占位响应体。 */
 static const char  ngx_ai_admin_body[] =
     "{\"status\":\"skeleton\"}\n";
@@ -194,6 +190,7 @@ ngx_int_t
 ngx_ai_aggregator_handler(ngx_http_request_t *r)
 {
     ngx_ai_aggregator_loc_conf_t  *alcf;  /* 当前 location 的模块配置 */
+    ngx_buf_t                     *b;     /* /metrics 渲染结果 */
 
     alcf = ngx_http_get_module_loc_conf(r, ngx_ai_aggregator_module);
 
@@ -209,9 +206,13 @@ ngx_ai_aggregator_handler(ngx_http_request_t *r)
     }
 
     if (alcf->metrics && ngx_ai_uri_eq(&r->uri, "/metrics")) {
-        return ngx_ai_send(r, NGX_HTTP_OK, &ngx_ai_text_type,
-                           ngx_ai_metrics_body,
-                           sizeof(ngx_ai_metrics_body) - 1);
+        b = ngx_ai_metrics_render(r);
+
+        if (b == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        return ngx_ai_send_buf(r, NGX_HTTP_OK, &ngx_ai_text_type, b);
     }
 
     if (alcf->admin && ngx_ai_uri_starts(&r->uri, &ngx_ai_admin_prefix)) {
@@ -1272,7 +1273,7 @@ ngx_ai_send(ngx_http_request_t *r, ngx_uint_t status, ngx_str_t *content_type,
 
 
 /*
- * 发送已经构造好的 buffer。
+ * 发送已经构造好的 buffer 给客户端。
  *
  * 与 ngx_ai_send 共用头部逻辑，但不再复制 body；调用方负责填好
  * b->pos/b->last 以及 last_buf/last_in_chain。
@@ -1281,8 +1282,15 @@ static ngx_int_t
 ngx_ai_send_buf(ngx_http_request_t *r, ngx_uint_t status,
     ngx_str_t *content_type, ngx_buf_t *b)
 {
-    ngx_chain_t  out; /* 单节点输出链 */
-    ngx_int_t    rc;  /* ngx_http_send_header 的返回值 */
+    ngx_chain_t                   out; /* 单节点输出链 */
+    ngx_int_t                     rc;  /* ngx_http_send_header 的返回值 */
+    ngx_ai_aggregator_ctx_t      *ctx; /* 请求上下文：取 provider/stream */
+
+    /* 模块直接生成的响应在这里计数；代理请求在上游 finalize 计数 */
+    ctx = ngx_http_get_module_ctx(r, ngx_ai_aggregator_module);
+
+    ngx_ai_metrics_request(ctx ? ctx->provider : NULL, status,
+                           ctx ? ctx->streaming : 0);
 
     r->headers_out.status = status;
 

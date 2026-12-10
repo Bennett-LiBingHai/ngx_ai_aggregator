@@ -30,7 +30,8 @@ AI 网关模块的 v1 骨架。行为/配置语义见 [`docs/ai聚合模块设�
   - reload 时按 provider 名 + 发现配置签名复用或清零共享快照
 - content handler：
   - `/health`、`/healthz` → 200 JSON
-  - `/metrics` → 纯文本占位
+  - `/metrics` → Prometheus 文本（请求/上游计数、耗时直方图、
+    `up` 与发现 gauge；每 worker 独立计数，带 `worker` 标签）
   - `/admin*` → JSON 占位
   - `ai_aggregator_prefix` 下的 API 请求：
     - **M0**：非流式透传（`create_request` / `process_header` /
@@ -136,12 +137,12 @@ SSL 构建的 nginx 跑。
 ## 下一步（TODO）
 
 M0 + 凭据 + 静态路由 + SSE + 非流式 chunked + 加权随机/摘除 + TLS + 自动发现
-已完成：
-`--features upstream,auth,routing,models,stream,weights,ejection,discovery,tls`
++ 指标已完成：
+`--features upstream,auth,routing,models,stream,weights,ejection,discovery,metrics,tls`
 全绿。后续：
 
-1. `$ai_*` 变量、指标、admin 实际内容。
-2. 发现相关收尾：发现指标。
+1. `$ai_*` 变量、admin 实际内容、TTFB/usage 指标。
+2. 发现收尾：429 `Retry-After`、`models_json_path` 配置期校验。
 
 可选（未排期）：同请求**连接阶段** failover（`ai_upstream_retry` /
 `ai_upstream_retry_tries`），默认 off；请求字节已发出或首字节已返回后不重试。

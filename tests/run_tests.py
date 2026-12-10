@@ -1267,6 +1267,56 @@ class EjectionTests(FeatureTest):
         self.assertFalse(json.loads(raw)["ready"])
 
 
+class MetricsTests(FeatureTest):
+    """指标：请求/上游计数、耗时直方图、up 与发现 gauge。"""
+    feature = "metrics"
+
+    def _scrape(self):
+        status, _, raw = http_request("GET", "/metrics")
+        self.assertEqual(status, 200, raw)
+        return raw.decode()
+
+    def test_request_metrics(self):
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+        )
+        self.assertEqual(status, 200, raw)
+
+        text = self._scrape()
+
+        self.assertIn("# TYPE ai_requests_total counter", text)
+        self.assertIn(
+            'ai_requests_total{provider="mock",code="200",stream="0"', text)
+        self.assertIn(
+            'ai_upstream_requests_total{provider="mock",code="200"', text)
+        self.assertIn(
+            'ai_request_duration_seconds_count{provider="mock"', text)
+        self.assertIn('ai_upstream_up{provider="mock"} 1', text)
+
+    def test_models_gauges(self):
+        deadline = time.monotonic() + 10
+        raw = b""
+
+        while time.monotonic() < deadline:
+            status, _, raw = http_request(
+                "POST", "/ai/v1/chat/completions",
+                {"model": "discovered-model", "messages": []},
+            )
+            if status == 200:
+                break
+            time.sleep(0.2)
+        else:
+            self.fail("discovery did not populate: %r" % raw)
+
+        text = self._scrape()
+
+        self.assertIn('ai_models_discovered{provider="mock"} 3', text)
+        self.assertIn('ai_models_stale{provider="mock"} 0', text)
+        self.assertIn(
+            'ai_models_last_success_timestamp_seconds{provider="mock"}', text)
+
+
 class DiscoveryTests(FeatureTest):
     """自动发现：共享快照填充后，发现模型可路由但默认不对外列出。"""
     feature = "discovery"

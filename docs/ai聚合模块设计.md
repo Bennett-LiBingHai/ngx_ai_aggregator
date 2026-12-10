@@ -396,12 +396,14 @@ ai_client_key_file /etc/nginx/ai_clients.conf;
 
 ### 8.2 指标（`ai_aggregator_metrics on`）
 
-- `ai_requests_total{provider,model,code,stream}`
-- `ai_request_duration_seconds`、`ai_ttfb_seconds`（histogram）
-- `ai_upstream_requests_total{provider,code}`
-- `ai_upstream_up{provider}`（被动状态：是否在摘除期）
-- `ai_models_discovered{provider}`、`ai_models_stale{provider}`
-- `ai_models_last_success_timestamp_seconds{provider}`
+- 当前实现：
+  - `ai_requests_total{provider,code,stream,worker}`
+  - `ai_request_duration_seconds`（histogram，{provider,worker}，仅代理请求）
+  - `ai_upstream_requests_total{provider,code,worker}`
+  - `ai_upstream_up{provider}`（被动状态：是否在摘除期）
+  - `ai_models_discovered{provider}`、`ai_models_stale{provider}`
+  - `ai_models_last_success_timestamp_seconds{provider}`
+- 未做：`model` 标签（等 v2 评估基数）、`ai_ttfb_seconds`、usage 相关指标。
 
 多 worker：v1 默认每 worker 独立计数，额外加 `worker="N"` 标签，由 Prometheus 聚合；不要为了合并计数引入热路径共享内存锁。`model` 标签在 `auto_expose` 打开后可能变多，v2 再评估基数控制。
 

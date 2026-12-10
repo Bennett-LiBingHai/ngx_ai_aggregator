@@ -2144,6 +2144,8 @@ ngx_ai_eject_zone_init(ngx_shm_zone_t *shm_zone, void *data)
 static ngx_int_t
 ngx_ai_aggregator_init_process(ngx_cycle_t *cycle)
 {
+    ngx_ai_metrics_init(cycle);
+
     if (ngx_ai_discovery_init(cycle) != NGX_OK) {
         return NGX_ERROR;
     }
