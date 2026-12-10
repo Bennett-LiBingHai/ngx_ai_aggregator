@@ -602,6 +602,13 @@ ngx_ai_aggregator_init_main_conf(ngx_conf_t *cf, void *conf)
     ngx_uint_t          j;   /* 重名检查用的前序下标 */
     ngx_uint_t          discovery_enabled; /* 是否有 provider 开启发现 */
 
+    /*
+     * /v1/models 里每个 Model 对象都需要 created 字段（OpenAI 规范必填）。
+     * 这里用配置加载时间固定下来，避免每次请求列表返回不同的值；
+     * reload 后变化是可接受的。
+     */
+    amcf->created = ngx_time();
+
     /* ---- 全局默认值 ---- */
 
     if (amcf->connect_timeout == NGX_CONF_UNSET_MSEC) {

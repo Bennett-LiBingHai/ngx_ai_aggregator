@@ -369,6 +369,30 @@ http {{
         weight  1;
         models  gpt-4o;
     }}
+
+    ai_upstream chunked_mock {{
+        addr    http://127.0.0.1:{mock_port};
+        format  openai;
+        key_ref mock_key;
+        weight  1;
+
+        models_discovery on;
+        models_path      "/v1/models?chunked=1";
+        models_json_path 'data[].id';
+    }}
+
+    ai_upstream expose_mock {{
+        addr    http://127.0.0.1:{mock_port};
+        format  openai;
+        key_ref mock_key;
+        weight  1;
+        models  gpt-4o;
+
+        models_discovery on;
+        models_path      /v1/models;
+        models_json_path 'data[].id';
+        models_auto_expose on;
+    }}
 {tls_upstreams}
     server {{
         listen 127.0.0.1:{nginx_port};
@@ -384,6 +408,20 @@ http {{
             ai_aggregator           on;
             ai_aggregator_prefix    /eject/v1/;
             ai_aggregator_upstreams mock bad_mock;
+            client_max_body_size    8m;
+        }}
+
+        location /chunked/ {{
+            ai_aggregator           on;
+            ai_aggregator_prefix    /chunked/v1/;
+            ai_aggregator_upstreams chunked_mock;
+            client_max_body_size    8m;
+        }}
+
+        location /expose/ {{
+            ai_aggregator           on;
+            ai_aggregator_prefix    /expose/v1/;
+            ai_aggregator_upstreams expose_mock;
             client_max_body_size    8m;
         }}
 {tls_locations}
@@ -819,7 +857,10 @@ class SkeletonTests(unittest.TestCase):
                 json.loads(raw)["error"]["code"], "not_implemented")
         else:
             self.assertEqual(status, 200, raw)
-            self.assertIn("data", json.loads(raw))
+            body = json.loads(raw)
+            self.assertIn("data", body)
+            for m in body["data"]:
+                self.assertIsInstance(m.get("created"), int, m)
 
     def test_metrics(self):
         status, headers, _ = http_request("GET", "/metrics")
@@ -1017,12 +1058,60 @@ class ModelsTests(FeatureTest):
         status, _, raw = http_request("GET", "/ai/v1/models")
         self.assertEqual(status, 200, raw)
 
-        ids = [m["id"] for m in json.loads(raw)["data"]]
+        data = json.loads(raw)["data"]
+        ids = [m["id"] for m in data]
         self.assertIn("gpt-4o", ids)
         self.assertIn("gpt-4o-mini", ids)
         self.assertIn("gpt-4o-alias", ids)
         self.assertIn("short-alias", ids)
         self.assertNotIn("definitely-not-a-model", ids)
+
+        # OpenAI Model 对象：id/object/created/owned_by 均为必填
+        for m in data:
+            self.assertEqual(m.get("object"), "model", m)
+            self.assertIsInstance(m.get("created"), int, m)
+            self.assertIn("owned_by", m)
+
+        # created 是配置加载时间，同一份列表里必须一致
+        self.assertEqual(len({m["created"] for m in data}), 1, data)
+
+    def test_model_retrieve(self):
+        status, _, raw = http_request("GET", "/ai/v1/models/gpt-4o-mini")
+        self.assertEqual(status, 200, raw)
+
+        obj = json.loads(raw)
+        self.assertEqual(obj["id"], "gpt-4o-mini")
+        self.assertEqual(obj["object"], "model")
+        self.assertIsInstance(obj["created"], int)
+        self.assertIn("owned_by", obj)
+
+        # 与列表的一致性：同一 alias 的 created 必须相同，且 id 是 alias
+        _, _, raw_list = http_request("GET", "/ai/v1/models")
+        listed = {m["id"]: m for m in json.loads(raw_list)["data"]}
+        self.assertEqual(obj["created"], listed["gpt-4o-mini"]["created"])
+
+    def test_model_retrieve_alias_returns_alias_id(self):
+        # gpt-4o-alias=gpt-4o：对外 id 是 alias，不是上游真实名
+        status, _, raw = http_request("GET", "/ai/v1/models/gpt-4o-alias")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["id"], "gpt-4o-alias")
+
+    def test_model_retrieve_unknown(self):
+        status, _, raw = http_request("GET", "/ai/v1/models/definitely-not-a-model")
+        self.assertEqual(status, 404, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "model_not_found")
+
+    def test_model_retrieve_method_not_allowed(self):
+        status, _, raw = http_request("POST", "/ai/v1/models/gpt-4o")
+        self.assertEqual(status, 405, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"],
+                         "method_not_allowed")
+
+    def test_model_retrieve_head(self):
+        status, headers, raw = http_request("HEAD", "/ai/v1/models/gpt-4o")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(raw, b"")
+        self.assertGreater(int(headers.get("Content-Length", "0")), 0)
 
 
 class WeightTests(FeatureTest):
@@ -1117,6 +1206,61 @@ class DiscoveryTests(FeatureTest):
         ids = [m["id"] for m in json.loads(raw)["data"]]
         self.assertNotIn("discovered-model", ids)
         self.assertIn("gpt-4o", ids)
+
+    def _wait_expose_discovered(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        raw = b""
+
+        while time.monotonic() < deadline:
+            status, _, raw = http_request(
+                "POST", "/expose/v1/chat/completions",
+                {"model": "discovered-model", "messages": []},
+            )
+            if status == 200:
+                return
+
+            time.sleep(0.2)
+
+        self.fail("discovery did not populate expose_mock: %r" % raw)
+
+    def test_auto_expose_lists_discovered_models(self):
+        self._wait_expose_discovered()
+
+        status, _, raw = http_request("GET", "/expose/v1/models")
+        self.assertEqual(status, 200, raw)
+
+        ids = [m["id"] for m in json.loads(raw)["data"]]
+
+        # 发现的模型进入可见集合；与静态 alias 同名时只列一次
+        self.assertIn("discovered-model", ids)
+        self.assertIn("gpt-4o-mini", ids)
+        self.assertEqual(ids.count("gpt-4o"), 1)
+
+    def test_auto_expose_single_model(self):
+        self._wait_expose_discovered()
+
+        status, _, raw = http_request(
+            "GET", "/expose/v1/models/discovered-model")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["id"], "discovered-model")
+
+    def test_chunked_discovery(self):
+        # chunked_mock 的 /v1/models 用 Transfer-Encoding: chunked 返回
+        deadline = time.monotonic() + 10
+        raw = b""
+
+        while time.monotonic() < deadline:
+            status, _, raw = http_request(
+                "POST", "/chunked/v1/chat/completions",
+                {"model": "discovered-model", "messages": []},
+            )
+
+            if status == 200:
+                return
+
+            time.sleep(0.2)
+
+        self.fail("chunked discovery did not populate: %r" % raw)
 
 
 class TLSTests(FeatureTest):

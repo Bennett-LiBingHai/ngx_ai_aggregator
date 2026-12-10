@@ -22,7 +22,8 @@ AI 网关模块的 v1 骨架。行为/配置语义见 [`docs/ai聚合模块设�
 - **自动发现（v1.5）**：
   - `ai_models_cache_zone` 共享区，按 provider 固定 slot + seqlock
   - 每个 worker 一个 timer，共享 `inflight` 原子标志，同一时刻只有一个 worker 拉取
-  - 异步 HTTP(S) 客户端：resolver、连接、TLS（SNI/证书校验）、Content-Length/close
+  - 异步 HTTP(S) 客户端：resolver、连接、TLS（SNI/证书校验）、
+    Content-Length / connection-close / **chunked** 响应
   - `models_path` / `models_json_path`（`data[].id` 这类简单语法）、
     `models_exclude` glob
   - 发现到的模型参与路由；`auto_expose off` 默认不出现在 `/v1/models`
@@ -46,6 +47,8 @@ AI 网关模块的 v1 骨架。行为/配置语义见 [`docs/ai聚合模块设�
     - 端点白名单：`chat/completions`、`completions`、`embeddings`、
       `images/generations`、`audio/speech`；方法/未知端点按 404/405 返回
     - `GET /v1/models` 从静态路由表生成，不再转发给上游
+    - `GET /v1/models/{model}` 返回单个 Model 对象（含 `created`），
+      id 为对外 alias；未知 alias 返回 404 `model_not_found`
     - 错误：非法 JSON 400、缺 model 400、未知 model 404、body 超限 413
     - **M4**：`stream:true` / `audio/speech` 走非缓冲路径
       （`u->buffering=0`），chunked 解码 filter 逐块 flush，关闭 gzip
@@ -69,9 +72,9 @@ AI 网关模块的 v1 骨架。行为/配置语义见 [`docs/ai聚合模块设�
 - 共享摘除区固定大小，最多 1024 个 provider；provider 名/顺序变化时
   reload 会清零摘除状态。
 - 自动发现只支持 raw `http(s)://` 上游；`upstream://` + discovery 配置期 EMERG。
-  发现响应暂不支持 chunked；`auto_expose on`（v2）未实现，发现的模型只参与
-  路由、默认不在 `/v1/models` 列出。stale 时继续用旧快照，`/healthz` 暂未把
-  stale 计入 readiness。
+  `auto_expose off`（默认）时发现的模型只参与路由、不在 `/v1/models` 列出；
+  `on` 时列入可见集合并按名字去重（与静态 alias 同名只列一次）。
+  stale 时继续用旧快照，`/healthz` 暂未把 stale 计入 readiness。
 - 不做请求级重试：同请求 failover 列为可选里程碑（仅连接阶段，默认 off）；
   配额/usage 未做；请求体 gzip 暂返回 400 而不是 415。
 
@@ -137,7 +140,7 @@ M0 + 凭据 + 静态路由 + SSE + 非流式 chunked + 加权随机/摘除 + TLS
 全绿。后续：
 
 1. `$ai_*` 变量、指标、admin 实际内容、readiness 逻辑。
-2. 发现相关收尾：`auto_expose on`（v2）、stale 计入 readiness、chunked 发现响应。
+2. 发现相关收尾：stale 计入 readiness、发现日志限速/指标。
 
 可选（未排期）：同请求**连接阶段** failover（`ai_upstream_retry` /
 `ai_upstream_retry_tries`），默认 off；请求字节已发出或首字节已返回后不重试。

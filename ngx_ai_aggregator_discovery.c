@@ -5,9 +5,8 @@
  * 触发后通过共享区的 inflight 原子标志抢到拉取权，异步 GET models_path，
  * 解析 JSON 后把模型名写进共享 slot（seqlock），请求路径无锁读取。
  *
- * 当前限制：
- *   - 支持 HTTP 和 DNS/字面 IP；https 发现暂未实现（会记录错误并保留旧数据）。
- *   - 响应支持 Content-Length / connection-close；chunked 暂不支持。
+ * 支持 HTTP/HTTPS、DNS 和字面 IP；响应支持 Content-Length、
+ * connection-close 和 chunked。
  */
 
 
@@ -27,6 +26,15 @@ typedef enum {
     NGX_AI_DISC_SEND,   //把 build_request() 生成的请求缓冲写到 socket
     NGX_AI_DISC_RECV    //读 HTTP 响应
 } ngx_ai_disc_phase_t;
+
+
+/* chunked 解码状态。 */
+typedef enum {
+    NGX_AI_DISC_CHUNK_SIZE = 0, /* 读 chunk 大小行 */
+    NGX_AI_DISC_CHUNK_DATA,     /* 读 chunk 数据 */
+    NGX_AI_DISC_CHUNK_CRLF,     /* 吃掉 chunk 后的 CRLF */
+    NGX_AI_DISC_CHUNK_DONE      /* 收到 0 长度 chunk */
+} ngx_ai_disc_chunk_t;
 
 
 /* JSON path 的一段：字段名 + 是否数组迭代。 */
@@ -66,6 +74,13 @@ typedef struct ngx_ai_discovery_s {
     size_t                         response_cap;   /* 响应缓冲容量，取自 models_fetch_max_size */
     size_t                         header_end;     /* 响应头结束位置（body 起点）；0 = 头未解析完 */
     off_t                          content_length; /* body 长度；-1 表示未知（读到连接关闭为止） */
+
+    ngx_uint_t                     chunked;       /* 1 = Transfer-Encoding: chunked */
+    ngx_uint_t                     chunk_state;   /* ngx_ai_disc_chunk_t */
+    size_t                         chunk_size;    /* 当前 chunk 剩余字节 */
+    size_t                         chunk_raw;     /* 原始响应里下一个未解码的位置 */
+    ngx_buf_t                     *body;         /* chunked 解码后的 body */
+    size_t                         body_len;      /* 解码后的 body 长度 */
 
     ngx_sockaddr_t                 addr_storage;   /* resolver 结果的 sockaddr 副本，脱离 ctx 仍有效 */
     socklen_t                      addr_socklen;   /* addr_storage 的有效字节数 */
@@ -107,6 +122,8 @@ static ngx_int_t ngx_ai_discovery_connect(ngx_ai_discovery_t *st,
     struct sockaddr *sa, socklen_t socklen, ngx_str_t *name);
 static ngx_int_t ngx_ai_discovery_build_request(ngx_ai_discovery_t *st);
 static ngx_int_t ngx_ai_discovery_parse_headers(ngx_ai_discovery_t *st);
+static ngx_int_t ngx_ai_discovery_process_chunked(ngx_ai_discovery_t *st);
+static ngx_int_t ngx_ai_disc_hex(u_char c);
 static ngx_int_t ngx_ai_discovery_parse_models(ngx_ai_discovery_t *st,
     ngx_ai_disc_models_t *models);
 static ngx_int_t ngx_ai_discovery_parse_path(ngx_str_t *path,
@@ -354,6 +371,14 @@ ngx_ai_discovery_start(ngx_ai_discovery_t *st)
     st->response_len = 0;
     st->header_end = 0;
     st->content_length = -1;
+
+    st->chunked = 0;
+    st->chunk_state = NGX_AI_DISC_CHUNK_SIZE;
+    st->chunk_size = 0;
+    st->chunk_raw = 0;
+    st->body = NULL;
+    st->body_len = 0;
+
     st->connection = NULL;
     st->resolve = NULL;
 
@@ -802,7 +827,17 @@ ngx_ai_discovery_continue(ngx_ai_discovery_t *st)
             }
 
             if (n == 0) {
-                /* 对端关闭：头已完整且 body 长度足够才算成功 */
+                /* 对端关闭：chunked 必须看到结束块；否则按 Content-Length 校验 */
+                if (st->chunked) {
+                    if (st->chunk_state == NGX_AI_DISC_CHUNK_DONE) {
+                        ngx_ai_discovery_succeeded(st);
+                        return;
+                    }
+
+                    ngx_ai_discovery_failed(st);
+                    return;
+                }
+
                 if (st->header_end != 0
                     && (st->content_length < 0
                         || st->response_len - st->header_end
@@ -832,6 +867,22 @@ ngx_ai_discovery_continue(ngx_ai_discovery_t *st)
                     /* 头还没收全 */
                     continue;
                 }
+            }
+
+            if (st->chunked) {
+                rc = ngx_ai_discovery_process_chunked(st);
+
+                if (rc == NGX_DONE) {
+                    ngx_ai_discovery_succeeded(st);
+                    return;
+                }
+
+                if (rc == NGX_ERROR) {
+                    ngx_ai_discovery_failed(st);
+                    return;
+                }
+
+                continue;
             }
 
             if (st->content_length >= 0
@@ -1027,11 +1078,19 @@ ngx_ai_discovery_parse_headers(ngx_ai_discovery_t *st)
             }
 
             if (ngx_ai_disc_contains_ci(v, next - v, "chunked")) {
-                ngx_log_error(NGX_LOG_WARN, st->log, 0,
-                              "ai_aggregator: chunked discovery response "
-                              "not supported for \"%V\"",
-                              &st->provider->name);
-                return NGX_ERROR;
+                st->chunked = 1;
+                st->content_length = -1;
+
+                st->body = ngx_create_temp_buf(st->tmp_pool,
+                                               st->response_cap);
+                if (st->body == NULL) {
+                    return NGX_ERROR;
+                }
+
+                st->body_len = 0;
+                st->chunk_state = NGX_AI_DISC_CHUNK_SIZE;
+                st->chunk_size = 0;
+                st->chunk_raw = st->header_end;
             }
         }
 
@@ -1040,6 +1099,152 @@ ngx_ai_discovery_parse_headers(ngx_ai_discovery_t *st)
     }
 
     return NGX_OK;
+}
+
+//返回字符对应的16进制数字
+static ngx_int_t
+ngx_ai_disc_hex(u_char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+
+    return NGX_ERROR;
+}
+
+
+/*
+ * 增量解码 chunked body。
+ *
+ * 原始响应在 response 缓冲里；chunk_raw 记录下一个未解码位置。
+ * 解码结果写入 body 缓冲，body_len 是有效长度。
+ * 返回 NGX_OK 继续（数据不够）、NGX_DONE 完成、NGX_ERROR 协议错误。
+ */
+static ngx_int_t
+ngx_ai_discovery_process_chunked(ngx_ai_discovery_t *st)
+{
+    u_char    *data, *nl, c;
+    size_t     len, pos, line_len, size, digits, i, n, avail;
+    ngx_int_t  v;
+
+    data = st->response->pos;
+    len = st->response_len;
+    pos = st->chunk_raw;
+
+    for ( ;; ) {
+        if (st->chunk_state == NGX_AI_DISC_CHUNK_DONE) {
+            st->chunk_raw = pos;
+            return NGX_DONE;
+        }
+
+        if (pos >= len) {
+            st->chunk_raw = pos;
+            return NGX_AGAIN;
+        }
+
+        switch (st->chunk_state) {
+
+        case NGX_AI_DISC_CHUNK_SIZE:
+            nl = ngx_strlchr(data + pos, data + len, '\n');
+
+            if (nl == NULL) {
+                st->chunk_raw = pos;
+                return NGX_AGAIN;
+            }
+
+            line_len = nl - (data + pos);
+
+            if (line_len && data[pos + line_len - 1] == '\r') {
+                line_len--;
+            }
+
+            size = 0;
+            digits = 0;
+
+            for (i = 0; i < line_len; i++) {
+                c = data[pos + i];
+
+                if (c == ';') {
+                    break;
+                }
+
+                if (c == ' ' || c == '\t') {
+                    continue;
+                }
+
+                v = ngx_ai_disc_hex(c);
+
+                if (v == NGX_ERROR || size > ((size_t) -1 >> 4)) {
+                    return NGX_ERROR;
+                }
+
+                size = size * 16 + (size_t) v;
+                digits++;
+            }
+
+            if (digits == 0) {
+                return NGX_ERROR;
+            }
+
+            pos = (nl - data) + 1;
+
+            if (size == 0) {
+                st->chunk_state = NGX_AI_DISC_CHUNK_DONE;
+                st->chunk_raw = pos;
+                return NGX_DONE;
+            }
+
+            st->chunk_size = size;
+            st->chunk_state = NGX_AI_DISC_CHUNK_DATA;
+            break;
+
+        case NGX_AI_DISC_CHUNK_DATA:
+            avail = len - pos;
+            n = avail < st->chunk_size ? avail : st->chunk_size;
+
+            if (st->body_len + n > st->response_cap) {
+                return NGX_ERROR;
+            }
+
+            ngx_memcpy(st->body->last, data + pos, n);
+            st->body->last += n;
+            st->body_len += n;
+
+            pos += n;
+            st->chunk_size -= n;
+
+            if (st->chunk_size == 0) {
+                st->chunk_state = NGX_AI_DISC_CHUNK_CRLF;
+            }
+
+            break;
+
+        case NGX_AI_DISC_CHUNK_CRLF:
+            if (len - pos < 2) {
+                st->chunk_raw = pos;
+                return NGX_AGAIN;
+            }
+
+            if (data[pos] != '\r' || data[pos + 1] != '\n') {
+                return NGX_ERROR;
+            }
+
+            pos += 2;
+            st->chunk_state = NGX_AI_DISC_CHUNK_SIZE;
+            break;
+
+        default:
+            return NGX_ERROR;
+        }
+    }
 }
 
 
@@ -1501,8 +1706,15 @@ ngx_ai_discovery_parse_models(ngx_ai_discovery_t *st,
         return NGX_ERROR;
     }
 
-    j.data = st->response->pos + st->header_end;
-    j.len = st->response_len - st->header_end;
+    if (st->chunked) {
+        j.data = st->body->pos;
+        j.len = st->body_len;
+
+    } else {
+        j.data = st->response->pos + st->header_end;
+        j.len = st->response_len - st->header_end;
+    }
+
     j.pos = 0;
 
     return ngx_ai_disc_walk(&j, segs, nseg, 0, models);

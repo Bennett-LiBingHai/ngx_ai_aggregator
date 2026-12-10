@@ -42,6 +42,10 @@ static void ngx_ai_body_ready(ngx_http_request_t *r);
 static ngx_int_t ngx_ai_models_response(ngx_http_request_t *r,
     ngx_ai_aggregator_loc_conf_t *alcf);
 
+/* 生成 /v1/models/{model} 响应：单个 Model 对象。 */
+static ngx_int_t ngx_ai_model_response(ngx_http_request_t *r,
+    ngx_ai_aggregator_loc_conf_t *alcf, ngx_str_t *id);
+
 /* 判断后缀是否为允许的 POST 模型端点。 */
 static ngx_int_t ngx_ai_is_post_endpoint(ngx_str_t *suffix);
 
@@ -65,6 +69,18 @@ static ngx_int_t ngx_ai_discovered_has(ngx_ai_provider_t *p,
 
 /* 判断 route[i] 的 alias 是否在前面出现过（用于 /v1/models 去重）。 */
 static ngx_int_t ngx_ai_alias_seen(ngx_ai_route_t *routes, ngx_uint_t i);
+
+/* 收集可见的发现模型名：只取 discovery 且 auto_expose 打开、已有成功快照的 provider。 */
+static ngx_int_t ngx_ai_discovered_collect(ngx_http_request_t *r,
+    ngx_ai_aggregator_loc_conf_t *alcf, ngx_array_t *names);
+
+/* 判断 name 是否等于某个静态 alias。 */
+static ngx_int_t ngx_ai_static_alias_has(ngx_ai_route_t *routes, ngx_uint_t n,
+    ngx_str_t *name);
+
+/* 判断 name 是否已在前 n 个发现名里出现过。 */
+static ngx_int_t ngx_ai_name_seen(ngx_str_t *names, ngx_uint_t n,
+    ngx_str_t *name);
 
 /* 把 body 里的 model 原始区间替换成 real。 */
 static ngx_int_t ngx_ai_rewrite_model(ngx_http_request_t *r, ngx_str_t *body,
@@ -90,6 +106,14 @@ static ngx_str_t  ngx_ai_post_endpoints[] = {
     ngx_string("audio/speech"),
     ngx_null_string
 };
+
+/*
+ * OpenAI Model 对象模板；/v1/models 列表和 /v1/models/{model} 共用。
+ * id/object/created/owned_by 是规范里的 required 字段。
+ */
+static const char  ngx_ai_model_item_fmt[] =
+    "{\"id\":\"%V\",\"object\":\"model\",\"created\":%T,"
+    "\"owned_by\":\"ai-gateway\"}";
 
 
 /* /health 响应体：只表示 worker 存活，不检查上游。 */
@@ -250,6 +274,22 @@ ngx_ai_start_api(ngx_http_request_t *r, ngx_ai_aggregator_loc_conf_t *alcf)
         return ngx_ai_models_response(r, alcf);
     }
 
+    /* GET/HEAD /v1/models/{model}：单个 Model 对象 */
+    if (suffix.len > sizeof("models/") - 1
+        && ngx_strncmp(suffix.data, "models/", sizeof("models/") - 1) == 0)
+    {
+        if (r->method != NGX_HTTP_GET && r->method != NGX_HTTP_HEAD) {
+            return ngx_ai_send(r, NGX_HTTP_NOT_ALLOWED, &ngx_ai_json_type,
+                               ngx_ai_method_body,
+                               sizeof(ngx_ai_method_body) - 1);
+        }
+
+        suffix.data += sizeof("models/") - 1;
+        suffix.len  -= sizeof("models/") - 1;
+
+        return ngx_ai_model_response(r, alcf, &suffix);
+    }
+
     if (!ngx_ai_is_post_endpoint(&suffix)) {
         return ngx_ai_send(r, NGX_HTTP_NOT_FOUND, &ngx_ai_json_type,
                            ngx_ai_not_found_body,
@@ -391,7 +431,9 @@ ngx_ai_body_ready(ngx_http_request_t *r)
 
 /*
  * 生成 /v1/models 响应。
- * 只列静态路由表里的 alias（发现模型和 auto_expose 留到后续）。
+ *
+ * 可见集合 = 静态路由 alias ∪（auto_expose on 时）发现快照里的模型名。
+ * 两部分都按名字去重：发现模型与静态 alias 同名时只列一次。
  */
 static ngx_int_t
 ngx_ai_models_response(ngx_http_request_t *r,
@@ -399,34 +441,64 @@ ngx_ai_models_response(ngx_http_request_t *r,
 {
     static const char  prefix[] = "{\"object\":\"list\",\"data\":[";
     static const char  suffix[] = "]}";
-    static const char  item_fmt[] =
-        "{\"id\":\"%V\",\"object\":\"model\",\"owned_by\":\"ai-gateway\"}";
 
+    ngx_ai_aggregator_main_conf_t  *amcf; /* http 级配置，取 created */
     ngx_ai_route_t  *routes;      /* 路由数组首元素 */
-    ngx_uint_t       i;           /* 路由下标 */
-    ngx_uint_t       first;       /* 是否还是第一个输出的 alias */
+    ngx_uint_t       nroutes;     /* 静态路由数量 */
+    ngx_array_t     *names;       /* 可见的发现模型名（auto_expose） */
+    ngx_str_t       *discovered;  /* names 首元素 */
+    ngx_uint_t       i, j;        /* 遍历下标 */
+    ngx_uint_t       first;       /* 是否还是第一个输出项 */
     size_t           len;         /* 响应体总长度 */
-    size_t           item_len;    /* item_fmt 去掉 %V 后的固定长度 */
+    size_t           item_len;    /* item_fmt 去掉 %V/%T 后的固定长度 */
+    time_t           created;     /* Model.created，配置加载时固定 */
     ngx_buf_t       *b;           /* 预拼的响应 buffer */
     u_char          *last;        /* 写指针 */
 
     routes = alcf->routes ? alcf->routes->elts : NULL;
+    nroutes = alcf->routes ? alcf->routes->nelts : 0;
+
+    amcf = ngx_http_get_module_main_conf(r, ngx_ai_aggregator_module);
+    created = amcf->created;
+
+    names = ngx_array_create(r->pool, 8, sizeof(ngx_str_t));
+    if (names == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    if (ngx_ai_discovered_collect(r, alcf, names) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
 
     //计算响应体长度；多候选路由表要按 alias 去重
-    item_len = sizeof(item_fmt) - 1 - 2;  /* %V 占 2 个字符 */
+    item_len = sizeof(ngx_ai_model_item_fmt) - 1 - 2 - 2;  /* %V、%T 各 2 字符 */
 
     len = (sizeof(prefix) - 1) + (sizeof(suffix) - 1);
     first = 1;
 
-    if (routes) {
-        for (i = 0; i < alcf->routes->nelts; i++) {
-            if (ngx_ai_alias_seen(routes, i)) {
-                continue;
-            }
-
-            len += item_len + routes[i].alias.len + (first ? 0 : 1);
-            first = 0;
+    for (i = 0; i < nroutes; i++) {
+        if (ngx_ai_alias_seen(routes, i)) {
+            continue;
         }
+
+        len += item_len + routes[i].alias.len + NGX_TIME_T_LEN
+               + (first ? 0 : 1);
+        first = 0;
+    }
+
+    /* 发现模型去重：静态 alias + 之前已列出的发现名 */
+    discovered = names->elts;
+
+    for (j = 0; j < names->nelts; j++) {
+        if (ngx_ai_static_alias_has(routes, nroutes, &discovered[j])
+            || ngx_ai_name_seen(discovered, j, &discovered[j]))
+        {
+            continue;
+        }
+
+        len += item_len + discovered[j].len + NGX_TIME_T_LEN
+               + (first ? 0 : 1);
+        first = 0;
     }
 
     b = ngx_create_temp_buf(r->pool, len);
@@ -438,24 +510,112 @@ ngx_ai_models_response(ngx_http_request_t *r,
     last = ngx_cpymem(b->pos, prefix, sizeof(prefix) - 1);
     first = 1;
 
-    if (routes) {
-        for (i = 0; i < alcf->routes->nelts; i++) {
-            if (ngx_ai_alias_seen(routes, i)) {
-                continue;
-            }
-
-            if (!first) {
-                *last++ = ',';
-            }
-
-            last = ngx_sprintf(last, item_fmt, &routes[i].alias);
-            first = 0;
+    for (i = 0; i < nroutes; i++) {
+        if (ngx_ai_alias_seen(routes, i)) {
+            continue;
         }
+
+        if (!first) {
+            *last++ = ',';
+        }
+
+        last = ngx_sprintf(last, ngx_ai_model_item_fmt,
+                           &routes[i].alias, created);
+        first = 0;
+    }
+
+    for (j = 0; j < names->nelts; j++) {
+        if (ngx_ai_static_alias_has(routes, nroutes, &discovered[j])
+            || ngx_ai_name_seen(discovered, j, &discovered[j]))
+        {
+            continue;
+        }
+
+        if (!first) {
+            *last++ = ',';
+        }
+
+        last = ngx_sprintf(last, ngx_ai_model_item_fmt,
+                           &discovered[j], created);
+        first = 0;
     }
 
     last = ngx_cpymem(last, suffix, sizeof(suffix) - 1);
 
     b->last = last;
+    b->last_buf = 1;
+    b->last_in_chain = 1;
+
+    return ngx_ai_send_buf(r, NGX_HTTP_OK, &ngx_ai_json_type, b);
+}
+
+
+/*
+ * 生成 /v1/models/{model} 响应：单个 Model 对象。
+ *
+ * 查找范围与 /v1/models 的可见集合一致：静态 alias，加上
+ * auto_expose on 时可路由的发现模型；id 用请求里的 alias。
+ * 未知模型返回 404 model_not_found。
+ */
+static ngx_int_t
+ngx_ai_model_response(ngx_http_request_t *r,
+    ngx_ai_aggregator_loc_conf_t *alcf, ngx_str_t *id)
+{
+    ngx_ai_aggregator_main_conf_t  *amcf;    /* http 级配置，取 created */
+    ngx_ai_route_t   *routes;                /* 路由数组首元素 */
+    ngx_ai_provider_t **providers;           /* 引用的 provider 数组 */
+    ngx_ai_provider_t *p;                    /* 当前 provider */
+    ngx_uint_t        i;                     /* 遍历下标 */
+    ngx_uint_t        found;                 /* 是否命中可见集合 */
+    size_t            len;                   /* 响应体长度 */
+    size_t            item_len;              /* 模板去掉 %V/%T 的固定长度 */
+    ngx_buf_t        *b;                     /* 预拼的响应 buffer */
+
+    routes = alcf->routes ? alcf->routes->elts : NULL;
+    found = 0;
+
+    for (i = 0; routes && i < alcf->routes->nelts; i++) {
+        if (routes[i].alias.len == id->len
+            && ngx_strncmp(routes[i].alias.data, id->data, id->len) == 0)
+        {
+            found = 1;
+            break;
+        }
+    }
+
+    /* 静态 alias 没命中时，auto_expose on 的发现模型同样可见 */
+    if (!found && alcf->resolved) {
+        providers = alcf->resolved->elts;
+
+        for (i = 0; i < alcf->resolved->nelts; i++) {
+            p = providers[i];
+
+            if (p->discovery && p->auto_expose
+                && ngx_ai_discovered_has(p, id))
+            {
+                found = 1;
+                break;
+            }
+        }
+    }
+
+    if (!found) {
+        return ngx_ai_send(r, NGX_HTTP_NOT_FOUND, &ngx_ai_json_type,
+                           ngx_ai_model_not_found_body,
+                           sizeof(ngx_ai_model_not_found_body) - 1);
+    }
+
+    amcf = ngx_http_get_module_main_conf(r, ngx_ai_aggregator_module);
+
+    item_len = sizeof(ngx_ai_model_item_fmt) - 1 - 2 - 2;  /* %V、%T 各 2 字符 */
+    len = item_len + id->len + NGX_TIME_T_LEN;
+
+    b = ngx_create_temp_buf(r->pool, len);
+    if (b == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    b->last = ngx_sprintf(b->last, ngx_ai_model_item_fmt, id, amcf->created);
     b->last_buf = 1;
     b->last_in_chain = 1;
 
@@ -803,6 +963,154 @@ ngx_ai_discovered_has(ngx_ai_provider_t *p, ngx_str_t *model)
 
         if (seq1 == seq2) {
             return found;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * 收集可见的发现模型名到 names。
+ *
+ * 只取 discovery 与 auto_expose 都打开、且成功拉取过（last_success != 0）
+ * 的 provider。seqlock 读取：拷贝整段名字池后校验前后 seq 一致，最多试 3 次；
+ * 拿不到稳定快照就跳过该 provider，绝不阻塞请求。名字指向 r->pool 里的拷贝。
+ */
+static ngx_int_t
+ngx_ai_discovered_collect(ngx_http_request_t *r,
+    ngx_ai_aggregator_loc_conf_t *alcf, ngx_array_t *names)
+{
+    ngx_ai_provider_t    **providers; /* 引用的 provider 数组 */
+    ngx_ai_provider_t     *p;         /* 当前 provider */
+    ngx_ai_models_slot_t  *slot;      /* provider 的快照 slot */
+    ngx_atomic_t           seq1, seq2;/* 读写前后的 seqlock */
+    u_char                *data;      /* 名字池 */
+    u_char                *copy;      /* 本次读取的名字池快照 */
+    size_t                 data_len;  /* 名字池长度 */
+    size_t                 off;       /* 名字池偏移 */
+    ngx_uint_t             count;     /* 模型数量 */
+    ngx_uint_t             name_len;  /* 当前名字长度 */
+    ngx_uint_t             i, j;      /* 遍历下标 */
+    ngx_uint_t             attempt;   /* 重试次数 */
+    ngx_str_t             *n;         /* 新加入的名字 */
+
+    if (alcf->resolved == NULL) {
+        return NGX_OK;
+    }
+
+    providers = alcf->resolved->elts;
+
+    for (i = 0; i < alcf->resolved->nelts; i++) {
+        p = providers[i];
+
+        if (!p->discovery || !p->auto_expose) {
+            continue;
+        }
+
+        slot = p->models_slot;
+
+        if (slot == NULL || slot->last_success == 0) {
+            continue;
+        }
+
+        for (attempt = 0; attempt < 3; attempt++) {
+            seq1 = slot->seq;
+
+            if (seq1 & 1) {
+                continue;
+            }
+
+            ngx_memory_barrier();
+
+            data_len = (size_t) slot->data_len;
+            count = (ngx_uint_t) slot->count;
+
+            if (data_len > p->models_capacity) {
+                continue;
+            }
+
+            if (data_len == 0) {
+                break;
+            }
+
+            data = (u_char *) slot + sizeof(ngx_ai_models_slot_t);
+            copy = ngx_pnalloc(r->pool, data_len);
+            if (copy == NULL) {
+                return NGX_ERROR;
+            }
+
+            ngx_memcpy(copy, data, data_len);
+
+            ngx_memory_barrier();
+            seq2 = slot->seq;
+
+            if (seq1 != seq2) {
+                continue;
+            }
+
+            //拷贝区布局：name_len|name|name_len|name...（u16 大端长度）
+            off = 0;
+
+            for (j = 0; j < count && off + 2 <= data_len; j++) {
+                name_len = ((ngx_uint_t) copy[off] << 8) | copy[off + 1];
+                off += 2;
+
+                if (name_len > data_len - off) {
+                    break;
+                }
+
+                n = ngx_array_push(names);
+                if (n == NULL) {
+                    return NGX_ERROR;
+                }
+
+                n->data = copy + off;
+                n->len = name_len;
+                off += name_len;
+            }
+
+            break;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * 判断 name 是否等于某个静态 alias。
+ */
+static ngx_int_t
+ngx_ai_static_alias_has(ngx_ai_route_t *routes, ngx_uint_t n, ngx_str_t *name)
+{
+    ngx_uint_t  i;  /* 路由下标 */
+
+    for (i = 0; i < n; i++) {
+        if (routes[i].alias.len == name->len
+            && ngx_strncmp(routes[i].alias.data, name->data, name->len) == 0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * 判断 name 是否已在前 n 个发现名里出现过。
+ */
+static ngx_int_t
+ngx_ai_name_seen(ngx_str_t *names, ngx_uint_t n, ngx_str_t *name)
+{
+    ngx_uint_t  i;  /* 前序下标 */
+
+    for (i = 0; i < n; i++) {
+        if (names[i].len == name->len
+            && ngx_strncmp(names[i].data, name->data, name->len) == 0)
+        {
+            return 1;
         }
     }
 

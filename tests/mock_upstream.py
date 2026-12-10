@@ -277,11 +277,17 @@ class MockHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
 
         if path == "/v1/models":
-            self._send_json(200, {
+            models = {
                 "object": "list",
                 "data": [{"id": m, "object": "model", "owned_by": "mock"}
                          for m in DEFAULT_MODELS],
-            })
+            }
+
+            if "chunked=1" in self.path:
+                self._send_json_chunked(200, models)
+            else:
+                self._send_json(200, models)
+
             return
 
         if path == "/_health":

@@ -146,15 +146,13 @@
 
 | 指令 | 默认 | 版本 | 说明 |
 |---|---|---|---|
-| `ai_aggregator on\|off` | off | v1 | 总开关，接管 content handler |
-| `ai_aggregator_prefix <uri>` | `/v1/` | v1 | `$uri` 前缀，必须以 `/` 开头和结尾 |
-| `ai_aggregator_api on\|off` | on | v1 | 是否处理 `{prefix}*` |
+| `ai_aggregator on\|off` | off | v1 | 总开关，接管 content handler，ai_aggregator on 只能写在叶子 location 上 |
+| `ai_aggregator_prefix <uri>` | `/v1/` | v1 | `$uri` 前缀，必须以 `/` 开头和结尾，uri包含location的前缀，ai API请求前缀 |
+| `ai_aggregator_api on\|off` | on | v1 | 是否处理 `{prefix}*`，必须同时配置ai_aggregator_upstreams |
 | `ai_aggregator_health on\|off` | on | v1 | 是否处理绝对路径 `/health`、`/healthz` |
 | `ai_aggregator_metrics on\|off` | off | v1 | 是否处理绝对路径 `/metrics` |
 | `ai_aggregator_admin on\|off` | off | v1 | 是否处理绝对路径 `/admin/*` |
 | `ai_aggregator_upstreams <name...>` | — | v1 | 引用 provider，可重复；重复出现为**追加**，同名去重并 WARN |
-
-注意：`ai_aggregator` 不向子 location 继承；本模块要求 `ai_aggregator on` 只出现在叶子 location。
 
 ### 4.2 http 级
 
@@ -167,20 +165,22 @@
 | `ai_upstream_read_timeout` | 300s | v1 | 上游相邻数据块空闲超时（流式同样适用） |
 | `ai_upstream_max_fails` | 2 | v1 | 连续失败多少次摘除 provider |
 | `ai_upstream_fail_timeout` | 10s | v1 | 摘除时长；到期后试探恢复 |
-| `ai_upstream_max_response` | 64m | v1 | 非流式响应上限，超过 → 502 |
-| `ai_request_max_json` | 8m | v1 | 需要解析 model 的请求体上限 |
+| `ai_upstream_max_response` | 64m | v1 | 上游非流式响应上限，超过 → 502 |
+| `ai_request_max_json` | 8m | v1 | 模块愿意解析的请求体上限；实际还须通过 core 的 `client_max_body_size`（默认 1m），见 §九 |
 | `ai_usage_tracking on\|off` | off | v1 | 是否解析响应 usage（有 CPU 成本） |
-| `ai_models_cache_zone <name> <size>` | — | v1.5 | 发现缓存 zone，auto 发现必配 |
-| `ai_models_discovery on\|off` | off | v1.5 | 全局默认，provider 内可覆盖 |
-| `ai_models_refresh_interval` | 300s | v1.5 | 0 = 启动后只拉一次 |
-| `ai_models_fetch_timeout` | 5s | v1.5 | 单次拉取超时 |
-| `ai_models_fetch_retries` | 2 | v1.5 | 拉取重试（带退避） |
-| `ai_models_fetch_max_size` | 4m | v1.5 | 发现响应上限 |
-| `ai_models_stale_ttl` | 3600s | v1.5 | 超过此时长未成功 → stale |
-| `ai_models_auto_expose on\|off` | off | v2 | 预留：发现到的模型是否对外列出 |
-| `ai_client_key_file <path>` | — | v1.5 | 内置客户端鉴权，见 §6.2 |
+| `ai_models_cache_zone <name> <size>` | — | v1.5 | 模型自动发现的共享内存空间，auto 发现必配 |
+| `ai_models_discovery on\|off` | off | v1.5 | 自动发现总开关（全局默认）：on 时各 provider 周期性拉取上游模型列表写入共享区，供选路使用；provider 内的 `models_discovery` 可单独覆盖。开启必须配 `ai_models_cache_zone`，且 provider 地址必须是裸 http(s)（不能是 `upstream://`） |
+| `ai_models_refresh_interval` | 300s | v1.5 | 两轮成功拉取之间的间隔；0 = 启动后只拉一次、之后不再刷新。provider 内 `models_refresh_interval` 可覆盖 |
+| `ai_models_fetch_timeout` | 5s | v1.5 | 单次拉取中 DNS 解析、建连和读写的空闲超时：某阶段连续这么久没有进展就放弃本轮。provider 内 `models_fetch_timeout` 可覆盖 |
+| `ai_models_fetch_retries` | 2 | v1.5 | 一轮拉取失败后的额外重试次数，间隔约 1s（带最多 10% 抖动）；用尽后等下一刷新周期。0 = 不重试。provider 内 `models_fetch_retries` 可覆盖 |
+| `ai_models_fetch_max_size` | 4m | v1.5 | 单次发现整个响应的缓冲上限；超过则丢弃本轮结果并走重试逻辑。仅 http 级，provider 不可覆盖 |
+| `ai_models_stale_ttl` | 3600s | v1.5 | 预留：某 provider 距上一次成功拉取模型列表超过此时长，其共享快照即视为 stale（设计上继续用旧列表服务，只影响 `/healthz` 和指标）；当前版本尚未消费该值。provider 内 `models_stale_ttl` 可覆盖 |
+| `ai_models_auto_expose on\|off` | off | v1.5 | 是否把发现到的模型也列入 `/v1/models`；开启后可见集合 = 静态 alias ∪ 发现模型，按名去重。provider 内 `models_auto_expose` 可覆盖 |
+| `ai_client_key_file <path>` | — | v1.5 | 预留：内置客户端鉴权（客户端 key → 允许的 provider）的 key 文件；当前只解析路径、尚未实现鉴权，见 §6.1 |
 
-其中 `ai_upstream_max_response`、`ai_request_max_json`、`ai_usage_tracking` 同时支持 location 级覆盖（location 值优先，例如对大上传接口单独放宽）。
+其中 `ai_upstream_max_response`、`ai_request_max_json`、`ai_usage_tracking` 计划在 v1.5 支持 location 级覆盖（location 值优先，例如对大上传接口单独放宽）；当前实现只有 http 级配置。
+
+> **`ai_request_max_json` 不是接收层上限**。请求体还会先经过 core 的 `client_max_body_size`（默认 **1m**）：超限时 nginx 在进入模块前就返回标准 413（默认 HTML 错误页，不是本模块的 JSON 格式）。因此 AI location 上实际生效的请求体上限是 **min(`client_max_body_size`, `ai_request_max_json`)**；要让 `ai_request_max_json` 真正生效，必须把 `client_max_body_size` 配得 ≥ 它（示例配置里两者同为 25m 正是这个原因）。
 
 所有 http 级 `ai_upstream` 块**顺序不限**：引用关系在 `init_main_conf` 统一校验，因此 `upstream://` 引用的原生 `upstream` 块写在后面也可以。
 
@@ -188,31 +188,32 @@
 
 | 字段 | 默认 | 版本 | 说明 |
 |---|---|---|---|
-| `addr <scheme://host[:port]>` | 必填 | v1 | 支持 `http`/`https`；或 `upstream://<name>` 引用原生连接池 |
-| `format openai\|ollama` | 必填 | v1 | **上游**协议格式；v1 只支持与客户端同为 OpenAI 协议的这两种；`anthropic`/`azure` 需要翻译，v2 预留，v1 配置 EMERG |
-| `base_path <uri>` | `/v1/` | v1 | 上游 API 基路径，必须以 `/` 开头和结尾 |
-| `weight <n>` | 100 | v1 | 同别名候选集内生效 |
-| `key_ref <ref>` | — | v1 | 引用 `ai_key_file` |
-| `key <literal>` | — | 测试 | 内联明文；release 构建直接 EMERG |
-| `key_header <name>` | 按 format | v1 | openai/ollama: `Authorization` |
-| `key_scheme <prefix>` | 按 format | v1 | openai/ollama: `Bearer`；空串表示不加前缀 |
-| `models <alias[=real]...>` | — | v1 | 静态声明；可重复，追加 |
-| `models_exclude <glob...>` | — | v1.5 | 只过滤发现结果，不影响静态声明 |
-| `models_discovery on\|off` | 继承 | v1.5 | provider 级覆盖 |
-| `models_path <uri>` | 按 format | v1.5 | openai: `/v1/models`；ollama: `/api/tags` |
-| `models_json_path <expr>` | 按 format | v1.5 | openai: `data[].id`；ollama: `models[].name` |
-| `models_refresh_interval` | 继承 | v1.5 | 同上 |
-| `models_fetch_timeout` | 继承 | v1.5 | 同上 |
-| `models_fetch_retries` | 继承 | v1.5 | 同上 |
-| `models_stale_ttl` | 继承 | v1.5 | 同上 |
-| `models_auto_expose on\|off` | 继承 | v2 | 预留 |
-| `ssl_verify on\|off` | on | v1 | https 默认校验证书 |
-| `ssl_ca_file <path>` | 系统 CA | v1 | 自定义 CA |
-| `ssl_server_name <name>` | addr host | v1 | SNI；`upstream://` + https 建议显式配置 |
-| `host_header <name>` | addr host | v1 | `Host` 头；`upstream://` 默认取池中第一个 server 的 host |
-| `connect_timeout` | 继承 | v1 | 覆盖全局 |
-| `send_timeout` | 继承 | v1 | 覆盖全局 |
-| `read_timeout` | 继承 | v1 | 覆盖全局 |
+| `addr <scheme://host[:port]>` | 必填 | v1 | 上游地址。`http://host[:port]` / `https://host[:port]`（默认端口 80/443），或 `upstream://<pool>` 引用原生 `upstream` 块。不能带路径（路径放 `base_path`）；`upstream://` 只借连接池/负载均衡，不走 TLS，
+如果是域名，需要配置resolver |
+| `format openai\|ollama` | 必填 | v1 | **上游**协议格式，只接受这两个值，其他值配置报错。当前只用来决定发现接口的默认 `models_path`/`models_json_path`；不改写请求/响应（客户端始终按 OpenAI 协议，v1 不做翻译） |
+| `base_path <uri>` | `/v1/` | v1 | 上游 API 基路径，必须 `/` 开头结尾。上游请求行 path = `base_path` + 客户端 prefix 之后的 suffix（含 query） |
+| `weight <n>` | 100 | v1 | 同一 alias 的候选集内做加权随机选路的相对权重，1..10000；跨 alias 互不影响 |
+| `key_ref <ref>` | — | v1 | 引用 `ai_key_file` 里的逻辑名，配置期解析成实际 key；与 `key` 互斥 |
+| `key <literal>` | — | 测试 | 内联明文 key；与 `key_ref` 互斥。设计上仅测试用，**按构建类型禁止（release EMERG）尚未实现** |
+| `key_header <name>` | `Authorization` | v1 | 注入凭据的请求头名；openai/ollama 相同 |
+| `key_scheme <prefix>` | `Bearer` | v1 | 凭据前缀，注入为 `<key_header>: <scheme> <key>`。代码支持空 scheme（不加前缀），但当前配置解析会把空串重置为默认值，实际配不出 |
+| `models <alias[=real]...>` | — | v1 | 静态模型声明，空格分隔，可重复出现（追加）。`alias` 对外、`real` 发给上游；同一 provider 内 alias 不得重复，名字不能含空白/引号/反斜杠 |
+| `models_exclude <glob...>` | — | v1.5 | 发现结果的排除 glob（支持 `*`/`?`），在加入可路由集合前过滤；不影响 `models` 静态声明 |
+| `models_discovery on\|off` | 继承 | v1.5 | 该 provider 是否自动发现模型，缺省继承全局。开启要求：已配 `ai_models_cache_zone`、addr 是裸 http(s)（不能 `upstream://`）、`models_path` 以 `/` 开头、hostname 时需配 `resolver` |
+| `models_path <uri>` | 按 format | v1.5 | 发现接口路径：openai `/v1/models`、ollama `/api/tags`，必须以 `/` 开头 |
+| `models_json_path <expr>` | 按 format | v1.5 | 从发现响应提取模型名的表达式：openai `data[].id`、ollama `models[].name`。语法：`.` 分字段，`[]` 表示数组迭代，最后一段须为字符串 |
+| `models_refresh_interval` | 继承 | v1.5 | 刷新周期，0 = 只拉一次；语义同全局 `ai_models_refresh_interval` |
+| `models_fetch_timeout` | 继承 | v1.5 | 单次拉取的 DNS/建连/读写空闲超时；同全局 `ai_models_fetch_timeout` |
+| `models_fetch_retries` | 继承 | v1.5 | 失败后的额外重试次数（约 1s 间隔）；同全局 `ai_models_fetch_retries` |
+| `models_stale_ttl` | 继承 | v1.5 | 快照 stale 判定阈值；当前未实现；同全局 `ai_models_stale_ttl` |
+| `models_auto_expose on\|off` | 继承 | v1.5 | 该 provider 的发现模型是否进入 `/v1/models`；缺省继承全局。只影响可见集合，不影响路由与 `models_exclude` |
+| `ssl_verify on\|off` | on | v1 | 对 `https://` 上游是否校验证书；`upstream://` 不走 TLS，此项无效 |
+| `ssl_ca_file <path>` | 系统 CA | v1 | 自定义 CA（PEM）；`ssl_verify on` 且未配时用系统 CA |
+| `ssl_server_name <name>` | addr host | v1 | TLS SNI 和证书校验主机名，默认 addr 的 host，支持变量；仅 `https://` 地址生效（`upstream://` 不走 TLS） |
+| `host_header <name>` | addr host | v1 | 发往上游的 `Host` 头。裸地址默认 `host[:port]`；`upstream://` 默认是 upstream 块名（池名），一般需显式覆盖成真实域名 |
+| `connect_timeout` | 继承 | v1 | 覆盖全局 `ai_upstream_connect_timeout`（TCP 建连） |
+| `send_timeout` | 继承 | v1 | 覆盖全局 `ai_upstream_send_timeout`（向上游发送请求） |
+| `read_timeout` | 继承 | v1 | 覆盖全局 `ai_upstream_read_timeout`（上游数据块间空闲超时，流式同样适用） |
 
 说明：
 
@@ -253,20 +254,20 @@ openai_east     sk-yyyyyyyy
 
 - **每个 worker 都注册 timer**（首次 0..1s jitter，之后按 refresh_interval），共享区的 `inflight` 原子标志用 `ngx_atomic_cmp_set` 决定谁去拉；不用互斥锁。只让"首个 worker"注册 timer 的话，该 worker 退出后就再没人刷新。
 - **没有跨 I/O 的锁**：拉取期间只置 `inflight`，完成/失败后释放；写回用 seqlock。
-- 拉取使用模块自带的异步 HTTP(S) 客户端（DNS + TLS/SNI + 校验 + 读超时 + abort + 响应上限）。这是一个独立子系统，不要指望复用请求路径的代码；hostname 必须配置 `resolver`。
+- 拉取使用模块自带的异步 HTTP(S) 客户端（DNS + TLS/SNI + 校验 + 读超时 + abort + 响应上限），响应支持 Content-Length、connection-close 和 chunked。这是一个独立子系统，不要指望复用请求路径的代码；hostname 必须配置 `resolver`。
 - 共享区按 provider 存"模型列表 + 状态 + 最后成功时间"；固定 slot 数据区，写入用 seqlock，读侧无锁。**不要跨进程存指针**，名字池内联在 slot 里。
-- 响应超过 `ai_models_fetch_max_size` 直接丢弃；429 时按 `Retry-After` 退避。
-- 失败保留上一次成功结果；超过 `stale_ttl` 标记 stale，但**继续服务旧列表**，只影响 `/healthz` 和指标。
+- 响应超过 `ai_models_fetch_max_size` 直接丢弃；429 目前按普通失败重试（Retry-After 处理是收尾项）。
+- 失败保留上一次成功结果；超过 `stale_ttl` 标记 stale，但**继续服务旧列表**；stale 接入 `/healthz` 和指标是收尾项。
 - 首次启动尚未成功时，回退到静态 `models`；静态也为空时，请求按"模型不存在"处理（404），直到首轮发现成功。
 - reload 时用固定 tag 注册共享区，name/size 相同则复用旧数据；不同则冷启动。
 
-`models_json_path` 语法（配置期解析成操作表）：
+`models_json_path` 语法（当前在每次拉取时解析）：
 
 - `.` 分隔字段名；字段后可跟 `[]` 表示数组迭代；最终字段必须是字符串。
 - 支持：`data[].id`、`models[].name`、`result.items[].name`。
-- 不支持过滤、下标、通配符。非法表达式 EMERG。
+- 不支持过滤、下标、通配符。非法表达式会让该轮发现失败（提前到配置期 EMERG 是收尾项）。
 
-`models_exclude` 使用 `fnmatch` 语义，只作用于发现结果，且在加入可路由集合之前过滤。
+`models_exclude` 使用简单 glob（`*` / `?`），只作用于发现结果，且在加入可路由集合之前过滤。
 
 ---
 
@@ -415,6 +416,8 @@ ai_client_key_file /etc/nginx/ai_clients.conf;
 | `ai_models_fetch_max_size` | 4m | 丢弃该轮发现结果 |
 | provider 数 / 每 provider 模型数 | 无硬限 | 实现时建议 1024 / 8192，超出 EMERG |
 | 并发上游连接 | 受 `worker_connections` 约束 | 文档提示上游连接也占 connection |
+
+> AI location 上实际生效的请求体上限是 **min(`client_max_body_size`, `ai_request_max_json`)**。`client_max_body_size` 在 core 层先检查（默认 1m），超限时在进入模块前就返回标准 413（默认 HTML 错误页，不是本模块的 JSON 格式）；要让 `ai_request_max_json` 真正生效，必须把它配得 ≥ 后者。
 
 **reload / 退出**：
 
@@ -618,8 +621,8 @@ v1 不允许通过 `/admin` 增删上游或改配置（v3 再设计持久化语�
 | 版本 | 新增 | 不破坏 |
 |---|---|---|
 | **v1** | OpenAI 同协议网关、静态 `models` + alias、SSE、加权随机路由 + 共享被动摘除、TLS（https + SNI + 证书校验）、超时/缓冲、变量/指标、只读 admin | — |
-| **v1.5** | 自动发现（openai/ollama）、`models_exclude`、`ai_client_key_file`、multipart 端点 | 关闭发现时行为同 v1 |
-| **v2** | Anthropic/Azure 协议翻译、`auto_expose on`、租户级 `models_allow`、主动健康探测 | 默认行为不变 |
+| **v1.5** | 自动发现（openai/ollama）、`models_exclude`、`auto_expose` 可见集合、`ai_client_key_file`、multipart 端点 | 关闭发现时行为同 v1 |
+| **v2** | Anthropic/Azure 协议翻译、租户级 `models_allow`、主动健康探测 | 默认行为不变 |
 | **v2.5** | `key_source vault\|kms`（替换 `key_ref` 的解析后端） | `key_ref` 语义不变 |
 | **v3** | `/v1/realtime` WS、`/admin` 动态上游增删 | 静态配置路径不变 |
 | **可选（未排期）** | 连接阶段安全 failover（`ai_upstream_retry` / `ai_upstream_retry_tries`） | 默认关闭，行为同 v1 |
@@ -630,7 +633,7 @@ v1 不允许通过 `/admin` 增删上游或改配置（v3 再设计持久化语�
 2. 自动发现只解决"上游有哪些模型"，不解决别名映射；别名映射永远是静态配置。
 3. 客户端鉴权是部署前提：模块不假设"能连上就是合法用户"。
 4. 凭据与上游定义分离（`key_ref` + `ai_key_file`），release 构建禁用内联 `key`。
-5. 自动发现默认不对外列出（`auto_expose off`），但发现的模型可用于路由。
+5. 自动发现默认不对外列出（`auto_expose off`），但发现的模型可用于路由；`auto_expose on` 时列入 `/v1/models` 并去重。
 6. `ai_upstream` 只允许出现在 `http` 级；用 `include` 拆文件，在 `init_main_conf` 统一校验。
 7. key 轮换与配置变更统一走 `nginx -s reload`；不做 mtime 热加载。
 

@@ -152,6 +152,8 @@ typedef struct {
   ngx_array_t *keys;         /* ngx_ai_key_t[]，解析后的凭据 */
   ngx_str_t client_key_file; /* v1.5 客户端 key 文件路径 */
 
+  time_t created; /* /v1/models 返回的 created：配置加载时固定 */
+
   ngx_str_t zone_name;               /* 发现共享区名字 */
   size_t zone_size;                  /* 发现共享区大小 */
   ngx_shm_zone_t *models_shm;        /* 发现共享区注册句柄 */

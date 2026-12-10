@@ -31,7 +31,7 @@ python3 tests/run_tests.py --nginx ... --keep -v
 | `stream` | SSE 逐块到达、`[DONE]` |
 | `weights` | 同 alias 多 provider 的加权随机分布（按 `X-AI-Upstream` 计数） |
 | `ejection` | 失败 provider 连续失败后被摘除（共享状态），请求转给健康 provider |
-| `discovery` | 自动发现填充共享快照；发现模型可路由但默认不在 `/v1/models` 列出 |
+| `discovery` | 自动发现填充共享快照（HTTP/HTTPS/chunked）；发现模型可路由但默认不在 `/v1/models` 列出；`auto_expose on` 时列出并按名去重（含单模型端点） |
 | `tls` | https 上游：正确 CA、`ssl_verify off`、错误 CA、SNI 不匹配；含 HTTPS 发现 |
 
 例如全量功能：

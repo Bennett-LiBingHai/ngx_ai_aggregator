@@ -114,8 +114,8 @@ clcf->handler = ngx_ai_aggregator_handler;
 > alias→real 改写、`/v1/models` 生成、端点白名单、流式/非流式两种
 > chunked 解码、无状态加权随机选路、共享区被动摘除，以及 https/TLS
 > （SNI、证书校验、ssl_verify off），以及自动发现（HTTP/HTTPS 拉取、共享快照、
-> 路由接入）。剩余可观测性，以及 `auto_expose on`、stale readiness、chunked
-> 发现响应等收尾项。
+> 路由接入、`auto_expose` 可见集合）。剩余可观测性，以及 stale readiness、
+> 发现日志限速/指标等收尾项。
 
 ---
 
@@ -401,7 +401,7 @@ ngx_ai_aggregator_handler(ngx_http_request_t *r)
 
 ### 7.2 body 读取与改写
 
-- 设置 `r->request_body_in_single_buf = 1`；如果 body 落到 temp file，在 `ai_request_max_json` 上限内读回内存；超过上限尽早 413。
+- 设置 `r->request_body_in_single_buf = 1`；如果 body 落到 temp file，在 `ai_request_max_json` 上限内读回内存；超过上限返回 413（当前实现是 body 读完后在 `ngx_ai_read_body` 里检查，不是提前中止读取）。
 - 解析只需顶层 `model`/`stream`：`ngx_ai_json` 用流式扫描，跳过嵌套值，限制深度和总大小。
 - 改写只替换 `model` 字符串值的字节区间，保留其余字节；长度变化时重建 chain，替换 `r->request_body->bufs`（core upstream 在 `init_request` 里会从 `r->request_body->bufs` 赋值给 `u->request_bufs`）。同时更新 `Content-Length`（在 `create_request` 里按 chain 计算）。
 - alias == real 时跳过改写。
@@ -637,7 +637,7 @@ RESOLVE → CONNECT → TLS_HANDSHAKE → SEND_REQUEST → RECV_HEADERS
 - 连接：`ngx_event_connect_peer`；读/写事件驱动，带 `fetch_timeout` 定时器。
 - DNS：`ngx_resolve_start` / `ngx_resolve_name`，使用 http 级 `resolver`；hostname + 未配 resolver 配置期 EMERG。
 - TLS：直接用 OpenSSL 的 `SSL_connect` / `SSL_read` / `SSL_write`，SNI 用 `SSL_set_tlsext_host_name`，主机名用 `X509_check_host` / `X509_check_ip_asc`。**不复用** nginx 的 `ngx_ssl_create_connection`，避免它的 client session cache 回调要求 `c->ssl` 是 `ngx_ssl_connection_t`。
-- HTTP：HTTP/1.1 GET，发 `Connection: close` / `Accept-Encoding: identity`；解析状态行/头；支持 Content-Length 和 connection-close，**chunked 发现响应暂不支持**；body 总量超过 `ai_models_fetch_max_size` 直接丢弃。429 Retry-After 暂未处理。
+- HTTP：HTTP/1.1 GET，发 `Connection: close` / `Accept-Encoding: identity`；解析状态行/头；支持 Content-Length、connection-close 和 **chunked**（增量解码，忽略 chunk extensions/trailers）；body 总量超过 `ai_models_fetch_max_size` 直接丢弃。429 Retry-After 暂未处理。
 - 退出：`exit_process` 里取消 timer、关闭连接；不要在关闭后回调里访问已释放的 pool。
 
 ### 10.3 共享区布局
