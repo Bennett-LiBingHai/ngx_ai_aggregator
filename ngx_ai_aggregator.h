@@ -246,6 +246,13 @@ ngx_int_t ngx_ai_json_parse_request(u_char *data, size_t len,
 ngx_uint_t ngx_ai_discovery_state(ngx_ai_provider_t *p);
 
 /*
+ * 把 provider 快照里的发现模型名复制到 names（名字指向 pool）。
+ * 未开启发现或还没成功拉取时 names 不变；返回 NGX_ERROR 仅表示内存不足。
+ */
+ngx_int_t ngx_ai_discovery_names(ngx_pool_t *pool, ngx_ai_provider_t *p,
+    ngx_array_t *names);
+
+/*
  * 指标子系统（ngx_ai_aggregator_metrics.c）。
  * init_process 里分配每 worker 计数区；发送/转发路径记录；/metrics 渲染。
  */
@@ -271,6 +278,14 @@ ngx_int_t ngx_ai_aggregator_handler(ngx_http_request_t *r);
  * 取值只读请求 ctx，不做解析；非 AI 请求返回 not_found。
  */
 ngx_int_t ngx_ai_aggregator_add_variables(ngx_conf_t *cf);
+
+/*
+ * 渲染 /admin 下的只读端点（upstreams/models/status）。
+ * suffix 为 "/admin/" 之后的部分；NGX_OK 时 *out 是 JSON 响应体，
+ * NGX_DECLINED 表示未知路径。
+ */
+ngx_int_t ngx_ai_admin_render(ngx_http_request_t *r, ngx_str_t *suffix,
+    ngx_buf_t **out);
 
 /*
  * 解析 ai_upstream <name> { ... } 块。

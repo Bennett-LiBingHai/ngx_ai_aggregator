@@ -6,7 +6,7 @@
  *   - 配置创建、合并、基本校验
  *   - provider 地址解析（http:// 与 upstream://）
  *   - M0：选第一个 provider 的非流式透传（见 ngx_ai_aggregator_upstream.c）
- *   - content handler：/health、/healthz、/metrics、/admin 占位端点
+ *   - content handler：/health、/healthz、/metrics、/admin 只读端点
  *   - $ai_* 变量：provider/model/stream/status/ttfb
  *
  * TODO（按 docs/ai聚合模块架构设计.md）：

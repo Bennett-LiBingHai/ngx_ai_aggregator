@@ -10,6 +10,7 @@ ngx_module_name=ngx_ai_aggregator_module
 # 源文件列表；auto/module 会据此填充 NGX_ADDON_SRCS（静态）
 # 或生成 ngx_ai_aggregator_module_modules.c（动态）
 ngx_module_srcs="$ngx_addon_dir/ngx_ai_aggregator_module.c \
+                  $ngx_addon_dir/ngx_ai_aggregator_admin.c \
                   $ngx_addon_dir/ngx_ai_aggregator_config.c \
                   $ngx_addon_dir/ngx_ai_aggregator_discovery.c \
                   $ngx_addon_dir/ngx_ai_aggregator_handler.c \

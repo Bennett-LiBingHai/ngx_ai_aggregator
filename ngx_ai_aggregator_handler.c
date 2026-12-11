@@ -2,7 +2,7 @@
  * content handler：端点分发、请求体解析、静态 alias 路由、上游转发入口。
  *
  * 当前能力：
- *   - 内建端点 /health、/healthz、/metrics、/admin
+ *   - 内建端点 /health、/healthz、/metrics、/admin 只读端点
  *   - GET /v1/models：从静态路由表生成
  *   - POST 模型端点：读取 body、解析顶层 model、alias→real 改写、转发
  *
@@ -98,7 +98,7 @@ static ngx_str_t  ngx_ai_json_type = ngx_string("application/json");
 static ngx_str_t  ngx_ai_text_type = ngx_string("text/plain");
 
 /* /admin 端点的绝对路径前缀；内建端点不参与 ai_aggregator_prefix。 */
-static ngx_str_t  ngx_ai_admin_prefix = ngx_string("/admin");
+static ngx_str_t  ngx_ai_admin_prefix = ngx_string("/admin/");
 
 
 /* 允许转发的 POST 模型端点；以 ngx_null_string 结尾。 */
@@ -123,10 +123,6 @@ static const char  ngx_ai_model_item_fmt[] =
 /* /health 响应体：只表示 worker 存活，不检查上游。 */
 static const char  ngx_ai_health_body[] =
     "{\"status\":\"ok\"}\n";
-
-/* /admin 占位响应体。 */
-static const char  ngx_ai_admin_body[] =
-    "{\"status\":\"skeleton\"}\n";
 
 /* API 请求找不到可用 provider 时的 503。 */
 static const char  ngx_ai_unavailable_body[] =
@@ -189,8 +185,10 @@ static const char  ngx_ai_internal_body[] =
 ngx_int_t
 ngx_ai_aggregator_handler(ngx_http_request_t *r)
 {
-    ngx_ai_aggregator_loc_conf_t  *alcf;  /* 当前 location 的模块配置 */
-    ngx_buf_t                     *b;     /* /metrics 渲染结果 */
+    ngx_ai_aggregator_loc_conf_t  *alcf;   /* 当前 location 的模块配置 */
+    ngx_buf_t                     *b;      /* /metrics 渲染结果 */
+    ngx_str_t                      suffix; /* /admin/ 之后的路径 */
+    ngx_int_t                      rc;     /* admin 渲染结果 */
 
     alcf = ngx_http_get_module_loc_conf(r, ngx_ai_aggregator_module);
 
@@ -216,9 +214,28 @@ ngx_ai_aggregator_handler(ngx_http_request_t *r)
     }
 
     if (alcf->admin && ngx_ai_uri_starts(&r->uri, &ngx_ai_admin_prefix)) {
-        return ngx_ai_send(r, NGX_HTTP_OK, &ngx_ai_json_type,
-                           ngx_ai_admin_body,
-                           sizeof(ngx_ai_admin_body) - 1);
+        if (r->method != NGX_HTTP_GET && r->method != NGX_HTTP_HEAD) {
+            return ngx_ai_send(r, NGX_HTTP_NOT_ALLOWED, &ngx_ai_json_type,
+                               ngx_ai_method_body,
+                               sizeof(ngx_ai_method_body) - 1);
+        }
+
+        suffix.data = r->uri.data + ngx_ai_admin_prefix.len;
+        suffix.len = r->uri.len - ngx_ai_admin_prefix.len;
+
+        rc = ngx_ai_admin_render(r, &suffix, &b);
+
+        if (rc == NGX_DECLINED) {
+            return ngx_ai_send(r, NGX_HTTP_NOT_FOUND, &ngx_ai_json_type,
+                               ngx_ai_not_found_body,
+                               sizeof(ngx_ai_not_found_body) - 1);
+        }
+
+        if (rc != NGX_OK) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        return ngx_ai_send_buf(r, NGX_HTTP_OK, &ngx_ai_json_type, b);
     }
 
     /* API 面：端点分发 + 模型路由 */
@@ -1038,27 +1055,17 @@ ngx_ai_discovered_has(ngx_ai_provider_t *p, ngx_str_t *model)
 /*
  * 收集可见的发现模型名到 names。
  *
- * 只取 discovery 与 auto_expose 都打开、且成功拉取过（last_success != 0）
- * 的 provider。seqlock 读取：拷贝整段名字池后校验前后 seq 一致，最多试 3 次；
- * 拿不到稳定快照就跳过该 provider，绝不阻塞请求。名字指向 r->pool 里的拷贝。
+ * 只取 discovery 与 auto_expose 都打开的 provider；快照读取由
+ * ngx_ai_discovery_names 完成（seqlock，拿不到稳定快照就跳过）。
+ * 名字指向 r->pool 里的拷贝。
  */
 static ngx_int_t
 ngx_ai_discovered_collect(ngx_http_request_t *r,
     ngx_ai_aggregator_loc_conf_t *alcf, ngx_array_t *names)
 {
-    ngx_ai_provider_t    **providers; /* 引用的 provider 数组 */
-    ngx_ai_provider_t     *p;         /* 当前 provider */
-    ngx_ai_models_slot_t  *slot;      /* provider 的快照 slot */
-    ngx_atomic_t           seq1, seq2;/* 读写前后的 seqlock */
-    u_char                *data;      /* 名字池 */
-    u_char                *copy;      /* 本次读取的名字池快照 */
-    size_t                 data_len;  /* 名字池长度 */
-    size_t                 off;       /* 名字池偏移 */
-    ngx_uint_t             count;     /* 模型数量 */
-    ngx_uint_t             name_len;  /* 当前名字长度 */
-    ngx_uint_t             i, j;      /* 遍历下标 */
-    ngx_uint_t             attempt;   /* 重试次数 */
-    ngx_str_t             *n;         /* 新加入的名字 */
+    ngx_ai_provider_t  **providers; /* 引用的 provider 数组 */
+    ngx_ai_provider_t   *p;         /* 当前 provider */
+    ngx_uint_t           i;         /* 遍历下标 */
 
     if (alcf->resolved == NULL) {
         return NGX_OK;
@@ -1073,69 +1080,8 @@ ngx_ai_discovered_collect(ngx_http_request_t *r,
             continue;
         }
 
-        slot = p->models_slot;
-
-        if (slot == NULL || slot->last_success == 0) {
-            continue;
-        }
-
-        for (attempt = 0; attempt < 3; attempt++) {
-            seq1 = slot->seq;
-
-            if (seq1 & 1) {
-                continue;
-            }
-
-            ngx_memory_barrier();
-
-            data_len = (size_t) slot->data_len;
-            count = (ngx_uint_t) slot->count;
-
-            if (data_len > p->models_capacity) {
-                continue;
-            }
-
-            if (data_len == 0) {
-                break;
-            }
-
-            data = (u_char *) slot + sizeof(ngx_ai_models_slot_t);
-            copy = ngx_pnalloc(r->pool, data_len);
-            if (copy == NULL) {
-                return NGX_ERROR;
-            }
-
-            ngx_memcpy(copy, data, data_len);
-
-            ngx_memory_barrier();
-            seq2 = slot->seq;
-
-            if (seq1 != seq2) {
-                continue;
-            }
-
-            //拷贝区布局：name_len|name|name_len|name...（u16 大端长度）
-            off = 0;
-
-            for (j = 0; j < count && off + 2 <= data_len; j++) {
-                name_len = ((ngx_uint_t) copy[off] << 8) | copy[off + 1];
-                off += 2;
-
-                if (name_len > data_len - off) {
-                    break;
-                }
-
-                n = ngx_array_push(names);
-                if (n == NULL) {
-                    return NGX_ERROR;
-                }
-
-                n->data = copy + off;
-                n->len = name_len;
-                off += name_len;
-            }
-
-            break;
+        if (ngx_ai_discovery_names(r->pool, p, names) != NGX_OK) {
+            return NGX_ERROR;
         }
     }
 

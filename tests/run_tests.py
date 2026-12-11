@@ -977,7 +977,76 @@ class SkeletonTests(unittest.TestCase):
     def test_admin(self):
         status, _, raw = http_request("GET", "/admin/upstreams")
         self.assertEqual(status, 200, raw)
-        self.assertIn("status", json.loads(raw))
+        self.assertIn("upstreams", json.loads(raw))
+
+
+class AdminTests(unittest.TestCase):
+    """只读 /admin 端点：upstreams / models / status。"""
+
+    def test_upstreams(self):
+        status, headers, raw = http_request("GET", "/admin/upstreams")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+
+        body = json.loads(raw)
+        names = [u["name"] for u in body["upstreams"]]
+        self.assertIn("mock", names)
+        self.assertIn("bad_mock", names)
+
+        mock = next(u for u in body["upstreams"] if u["name"] == "mock")
+        self.assertEqual(mock["format"], "openai")
+        self.assertEqual(mock["weight"], 2)
+        self.assertGreaterEqual(mock["models"], 1)
+        self.assertTrue(mock["discovery"])
+        self.assertIsInstance(mock["available"], bool)
+        self.assertIsInstance(mock["ejected_for_ms"], int)
+
+        for item in body["upstreams"]:
+            self.assertNotIn("key", item)
+            self.assertNotIn("key_ref", item)
+
+    def test_models(self):
+        status, _, raw = http_request("GET", "/admin/models")
+        self.assertEqual(status, 200, raw)
+
+        body = json.loads(raw)
+        mock = next(u for u in body["upstreams"] if u["name"] == "mock")
+        self.assertIn("gpt-4o-alias", mock["static"])
+        self.assertIn("short-alias", mock["static"])
+        self.assertIsInstance(mock["discovered"], list)
+        self.assertIn(mock["discovered_state"],
+                      ("init", "ok", "stale", "fail"))
+        self.assertIsInstance(mock["last_success"], int)
+        self.assertIsInstance(mock["stale"], bool)
+
+    def test_status(self):
+        status, _, raw = http_request("GET", "/admin/status")
+        self.assertEqual(status, 200, raw)
+
+        body = json.loads(raw)
+        self.assertEqual(body["module"], "ngx_ai_aggregator")
+        self.assertIsInstance(body["nginx_version"], str)
+        self.assertGreaterEqual(body["worker_processes"], 1)
+        self.assertGreater(body["zones"]["models"]["size"], 0)
+        self.assertGreater(body["zones"]["models"]["used"], 0)
+        self.assertGreater(body["zones"]["eject"]["used"], 0)
+
+    def test_unknown_endpoint(self):
+        status, _, raw = http_request("GET", "/admin/nope")
+        self.assertEqual(status, 404, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "not_found")
+
+    def test_method_not_allowed(self):
+        status, _, raw = http_request("POST", "/admin/upstreams",
+                                      {"name": "x"})
+        self.assertEqual(status, 405, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"],
+                         "method_not_allowed")
+
+    def test_head(self):
+        status, _, raw = http_request("HEAD", "/admin/upstreams")
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"")
 
 
 class UpstreamTests(FeatureTest):

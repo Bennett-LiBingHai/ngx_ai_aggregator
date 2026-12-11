@@ -1965,6 +1965,98 @@ ngx_ai_discovery_log(ngx_ai_discovery_t *st, ngx_uint_t level,
 
 
 /*
+ * 把 provider 最新发现快照里的模型名复制到 names。
+ *
+ * 与请求路径的读取方式一致：seqlock 拷贝整段名字池后校验前后 seq，
+ * 最多试 3 次；拿不到稳定快照就跳过（names 保持不变），绝不阻塞。
+ * 每个名字指向 pool 里的拷贝。返回 NGX_ERROR 仅表示内存不足。
+ */
+ngx_int_t
+ngx_ai_discovery_names(ngx_pool_t *pool, ngx_ai_provider_t *p,
+    ngx_array_t *names)
+{
+    ngx_ai_models_slot_t  *slot;     /* provider 的快照 slot */
+    ngx_atomic_t           seq1, seq2; /* 读写前后的 seqlock */
+    u_char                *data;     /* 名字池 */
+    u_char                *copy;     /* 本次读取的名字池快照 */
+    size_t                 data_len; /* 名字池长度 */
+    size_t                 off;      /* 名字池偏移 */
+    ngx_uint_t             count;    /* 模型数量 */
+    ngx_uint_t             name_len; /* 当前名字长度 */
+    ngx_uint_t             j;        /* 模型下标 */
+    ngx_uint_t             attempt;  /* 重试次数 */
+    ngx_str_t             *n;        /* 新加入的名字 */
+
+    slot = p->models_slot;
+
+    if (slot == NULL || slot->last_success == 0) {
+        return NGX_OK;
+    }
+
+    for (attempt = 0; attempt < 3; attempt++) {
+        seq1 = slot->seq;
+
+        if (seq1 & 1) {
+            continue;
+        }
+
+        ngx_memory_barrier();
+
+        data_len = (size_t) slot->data_len;
+        count = (ngx_uint_t) slot->count;
+
+        if (data_len > p->models_capacity) {
+            continue;
+        }
+
+        if (data_len == 0) {
+            return NGX_OK;
+        }
+
+        data = (u_char *) slot + sizeof(ngx_ai_models_slot_t);
+        copy = ngx_pnalloc(pool, data_len);
+        if (copy == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_memcpy(copy, data, data_len);
+
+        ngx_memory_barrier();
+        seq2 = slot->seq;
+
+        if (seq1 != seq2) {
+            continue;
+        }
+
+        /* 拷贝区布局：name_len|name|name_len|name...（u16 大端长度） */
+        off = 0;
+
+        for (j = 0; j < count && off + 2 <= data_len; j++) {
+            name_len = ((ngx_uint_t) copy[off] << 8) | copy[off + 1];
+            off += 2;
+
+            if (name_len > data_len - off) {
+                break;
+            }
+
+            n = ngx_array_push(names);
+            if (n == NULL) {
+                return NGX_ERROR;
+            }
+
+            n->data = copy + off;
+            n->len = name_len;
+            off += name_len;
+        }
+
+        return NGX_OK;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
  * 返回发现快照的派生状态。
  *
  * slot->state 只记录写入侧结论（INIT/OK/FAIL）；STALE 由读取侧按

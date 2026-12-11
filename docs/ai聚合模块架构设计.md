@@ -108,14 +108,14 @@ clcf->handler = ngx_ai_aggregator_handler;
 
 `config` 必须列出全部源文件（见 §14）。纯逻辑文件（json/router 的查表部分/util）尽量不依赖 `ngx_http_request_t`，方便单测。
 
-> 当前已落地的文件：`ngx_ai_aggregator.h`、`ngx_ai_aggregator_module.c`、`ngx_ai_aggregator_config.c`、`ngx_ai_aggregator_handler.c`、`ngx_ai_aggregator_upstream.c`、`ngx_ai_aggregator_variables.c`。
+> 当前已落地的文件：`ngx_ai_aggregator.h`、`ngx_ai_aggregator_module.c`、`ngx_ai_aggregator_config.c`、`ngx_ai_aggregator_handler.c`、`ngx_ai_aggregator_upstream.c`、`ngx_ai_aggregator_variables.c`、`ngx_ai_aggregator_admin.c`。
 > M0 + 凭据 + 静态路由 + SSE + 非流式 chunked + 加权随机/被动摘除已实现：
 > 非流式透传、`ai_key_file`/`key_ref` 注入、顶层 JSON `model` 解析、
 > alias→real 改写、`/v1/models` 生成、端点白名单、流式/非流式两种
 > chunked 解码、无状态加权随机选路、共享区被动摘除，以及 https/TLS
 > （SNI、证书校验、ssl_verify off），以及自动发现（HTTP/HTTPS 拉取、共享快照、
-> 路由接入、`auto_expose` 可见集合、stale readiness、指标、`$ai_*` 变量）。
-> 剩余 admin 实际内容、TTFB/usage 指标等。
+> 路由接入、`auto_expose` 可见集合、stale readiness、指标、`$ai_*` 变量、
+> `/admin` 只读端点）。剩余 TTFB/usage 指标等。
 
 ---
 
