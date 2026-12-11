@@ -7,6 +7,7 @@
  *   - provider 地址解析（http:// 与 upstream://）
  *   - M0：选第一个 provider 的非流式透传（见 ngx_ai_aggregator_upstream.c）
  *   - content handler：/health、/healthz、/metrics、/admin 占位端点
+ *   - $ai_* 变量：provider/model/stream/status/ttfb
  *
  * TODO（按 docs/ai聚合模块架构设计.md）：
  *   - https / SSL 上下文
@@ -14,7 +15,7 @@
  *   - 多 provider 路由（alias + 权重 + 被动摘除）
  *   - SSE / chunked 流式响应
  *   - 自动发现（worker timer + 异步 HTTP + 共享区）
- *   - $ai_* 变量 / 指标 / admin 实际内容
+ *   - admin 实际内容
  */
 
 
@@ -495,7 +496,7 @@ static ngx_command_t  ngx_ai_aggregator_commands[] = {
 
 /* 模块的 HTTP 回调表：main/loc conf 的创建、初始化与合并。 */
 static ngx_http_module_t  ngx_ai_aggregator_module_ctx = {
-    NULL,                                  /* preconfiguration */
+    ngx_ai_aggregator_add_variables,       /* preconfiguration */
     NULL,                                  /* postconfiguration */
 
     ngx_ai_aggregator_create_main_conf,    /* create main configuration */

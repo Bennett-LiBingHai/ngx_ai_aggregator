@@ -327,6 +327,8 @@ events {{
 
 http {{
     access_log {WORKDIR}/access.log;
+    log_format ai_vars '$ai_provider|$ai_model|$ai_upstream_model'
+                       '|$ai_stream|$ai_status|$ai_ttfb';
 
     client_body_temp_path {WORKDIR}/client_body_temp;
     proxy_temp_path       {WORKDIR}/proxy_temp;
@@ -443,6 +445,14 @@ http {{
             ai_aggregator_prefix    /stale/v1/;
             ai_aggregator_upstreams stale_mock;
             client_max_body_size    8m;
+        }}
+
+        location /vars/ {{
+            ai_aggregator           on;
+            ai_aggregator_prefix    /vars/v1/;
+            ai_aggregator_upstreams mock;
+            client_max_body_size    8m;
+            access_log              {WORKDIR}/access_vars.log ai_vars;
         }}
 {tls_locations}
         location = /health {{
@@ -1538,6 +1548,94 @@ class StreamTests(FeatureTest):
             conn.close()
 
 
+class VariablesTests(FeatureTest):
+    """$ai_* 变量：access_log 里的 provider/model/stream/status/ttfb。"""
+    feature = "variables"
+
+    def setUp(self):
+        super().setUp()
+        reset_mock()
+        self.log_path = Path(WORKDIR) / "access_vars.log"
+
+    def _log_lines(self):
+        try:
+            return self.log_path.read_text().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def _wait_new_line(self, before):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            lines = self._log_lines()
+            if len(lines) > before:
+                return lines[-1]
+            time.sleep(0.05)
+        self.fail("access_vars.log was not written")
+
+    def _request(self, method, path, body=None, headers=None):
+        before = len(self._log_lines())
+        status, resp_headers, raw = http_request(
+            method, path, body=body, headers=headers)
+        line = self._wait_new_line(before)
+        return status, resp_headers, raw, line
+
+    def test_non_stream_variables(self):
+        status, _, raw, line = self._request(
+            "POST", "/vars/v1/chat/completions",
+            {"model": "gpt-4o-alias", "messages": []})
+        self.assertEqual(status, 200, raw)
+
+        provider, model, upstream_model, stream, code, ttfb = line.split("|")
+        self.assertEqual(provider, "mock")
+        self.assertEqual(model, "gpt-4o-alias")
+        self.assertEqual(upstream_model, "gpt-4o")
+        self.assertEqual(stream, "0")
+        self.assertEqual(code, "200")
+        self.assertGreaterEqual(int(ttfb), 0)
+
+    def test_stream_variables(self):
+        before = len(self._log_lines())
+
+        conn, resp = open_stream(
+            "/vars/v1/chat/completions",
+            {"model": "gpt-4o", "stream": True, "messages": []},
+            headers={"X-Mock-Chunk-Delay": "0.05"})
+
+        try:
+            while resp.readline():
+                pass
+        finally:
+            conn.close()
+
+        line = self._wait_new_line(before)
+        provider, model, upstream_model, stream, code, ttfb = line.split("|")
+        self.assertEqual(provider, "mock")
+        self.assertEqual(model, "gpt-4o")
+        self.assertEqual(upstream_model, "gpt-4o")
+        self.assertEqual(stream, "1")
+        self.assertEqual(code, "200")
+        self.assertGreaterEqual(int(ttfb), 0)
+
+    def test_unknown_model_variables(self):
+        status, _, raw, line = self._request(
+            "POST", "/vars/v1/chat/completions",
+            {"model": "definitely-not-a-model", "messages": []})
+        self.assertEqual(status, 404, raw)
+
+        provider, model, upstream_model, stream, code, ttfb = line.split("|")
+        self.assertEqual(provider, "-")
+        self.assertEqual(model, "definitely-not-a-model")
+        self.assertEqual(upstream_model, "-")
+        self.assertEqual(stream, "0")
+        self.assertEqual(code, "404")
+        self.assertEqual(ttfb, "-")
+
+    def test_no_ctx_variables_are_empty(self):
+        status, _, raw, line = self._request("GET", "/vars/v1/models")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(line, "-|-|-|-|-|-")
+
+
 # ---------------------------------------------------------------------- main
 
 def main():
@@ -1549,7 +1647,7 @@ def main():
     parser.add_argument("--features", default="",
                         help="comma separated: "
                              "upstream,auth,routing,models,stream,weights,"
-                             "ejection,discovery,tls")
+                             "ejection,discovery,metrics,variables,tls")
     parser.add_argument("--keep", action="store_true",
                         help="keep the temporary workdir even on success")
     parser.add_argument("-v", "--verbose", action="store_true")

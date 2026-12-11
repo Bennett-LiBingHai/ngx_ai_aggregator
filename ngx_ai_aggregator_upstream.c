@@ -1060,12 +1060,20 @@ ngx_ai_upstream_chunked_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
 static ngx_int_t
 ngx_ai_upstream_non_buffered_copy_filter(void *data, ssize_t bytes)
 {
-    ngx_http_request_t   *r = data;  /* 当前请求 */
-    ngx_http_upstream_t  *u;         /* core upstream 对象 */
-    ngx_buf_t            *b;         /* 上游预读 buffer */
-    ngx_chain_t          *cl, **ll;  /* 输出链和尾指针 */
+    ngx_http_request_t       *r = data;  /* 当前请求 */
+    ngx_http_upstream_t      *u;         /* core upstream 对象 */
+    ngx_ai_aggregator_ctx_t  *ctx;       /* 请求上下文，记录 TTFB */
+    ngx_buf_t                *b;         /* 上游预读 buffer */
+    ngx_chain_t              *cl, **ll;  /* 输出链和尾指针 */
 
     u = r->upstream;
+
+    /* $ai_ttfb：流式请求在首块数据到达时记录 */
+    ctx = ngx_http_get_module_ctx(r, ngx_ai_aggregator_module);
+    if (ctx != NULL && !ctx->ttfb_set && bytes > 0) {
+        ctx->ttfb = ngx_current_msec - u->start_time;
+        ctx->ttfb_set = 1;
+    }
 
     if (u->length == 0) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
@@ -1144,6 +1152,12 @@ ngx_ai_upstream_non_buffered_chunked_filter(void *data, ssize_t bytes)
 
     if (ctx == NULL) {
         return NGX_ERROR;
+    }
+
+    /* $ai_ttfb：流式请求在首块数据到达时记录 */
+    if (!ctx->ttfb_set && bytes > 0) {
+        ctx->ttfb = ngx_current_msec - u->start_time;
+        ctx->ttfb_set = 1;
     }
 
     b = &u->buffer;
@@ -1271,8 +1285,17 @@ ngx_ai_upstream_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
     u = r->upstream;
     status = (u && u->state) ? (ngx_int_t) u->state->status : 0;
 
+    /* $ai_ttfb：非流式用完整响应耗时；流式已在 non-buffered 首块记录 */
+    if (!ctx->streaming && !ctx->ttfb_set && u != NULL && u->state != NULL
+        && u->state->response_time != (ngx_msec_t) -1)
+    {
+        ctx->ttfb = u->state->response_time;
+        ctx->ttfb_set = 1;
+    }
+
     /* 客户端主动断开不归咎上游；仍按 499 记一次指标 */
     if (rc == NGX_HTTP_CLIENT_CLOSED_REQUEST || r->connection->error) {
+        ctx->status_code = NGX_HTTP_CLIENT_CLOSED_REQUEST;
         ngx_ai_metrics_request(ctx->provider,
                                NGX_HTTP_CLIENT_CLOSED_REQUEST,
                                ctx->streaming);
@@ -1289,6 +1312,8 @@ ngx_ai_upstream_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
     } else {
         code = NGX_HTTP_BAD_GATEWAY;
     }
+
+    ctx->status_code = code;  /* $ai_status：最终返回给客户端的状态码 */
 
     ngx_ai_metrics_request(ctx->provider, code, ctx->streaming);
     ngx_ai_metrics_upstream(ctx->provider, code);

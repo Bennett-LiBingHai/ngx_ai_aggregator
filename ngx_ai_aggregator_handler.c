@@ -385,6 +385,9 @@ ngx_ai_body_ready(ngx_http_request_t *r)
         return;
     }
 
+    /* $ai_model：客户端请求的别名（model 值仍指向请求体内存） */
+    ctx->alias = jreq.model;
+
     /* stream:true 走非缓冲转发 */
     ctx->streaming = ctx->streaming || jreq.stream;
 
@@ -406,6 +409,7 @@ ngx_ai_body_ready(ngx_http_request_t *r)
     }
 
     ctx->provider = provider;
+    ctx->real = real;  /* $ai_upstream_model：实际发给上游的名字 */
 
     //替换model
     /* alias != real 时只替换 model 字符串值的字节区间 */
@@ -1288,6 +1292,10 @@ ngx_ai_send_buf(ngx_http_request_t *r, ngx_uint_t status,
 
     /* 模块直接生成的响应在这里计数；代理请求在上游 finalize 计数 */
     ctx = ngx_http_get_module_ctx(r, ngx_ai_aggregator_module);
+
+    if (ctx != NULL) {
+        ctx->status_code = status;  /* $ai_status：最终返回给客户端的状态码 */
+    }
 
     ngx_ai_metrics_request(ctx ? ctx->provider : NULL, status,
                            ctx ? ctx->streaming : 0);

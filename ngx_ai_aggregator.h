@@ -216,9 +216,13 @@ typedef struct {
   ngx_ai_provider_t *provider; /* 本次请求选中的 provider */
   ngx_http_status_t status;    /* 上游状态行解析状态 */
   ngx_http_chunked_t chunked;  /* 非缓冲 chunked 解析状态 */
+  ngx_str_t alias;             /* 客户端请求的模型别名（$ai_model） */
+  ngx_str_t real;              /* 实际转发给上游的模型名（$ai_upstream_model） */
+  ngx_msec_t ttfb;             /* 首块数据耗时 ms（$ai_ttfb），ttfb_set 为 0 时无值 */
   ngx_uint_t head : 1;         /* 是否 HEAD 请求 */
   ngx_uint_t streaming : 1;    /* 是否流式请求（SSE/二进制流） */
-  ngx_uint_t status_code;      /* 最终状态码（预留给指标/日志） */
+  ngx_uint_t ttfb_set : 1;     /* ttfb 是否已经记录 */
+  ngx_uint_t status_code;      /* 最终返回给客户端的状态码（$ai_status），0 表示无值 */
 } ngx_ai_aggregator_ctx_t;
 
 /* 请求体 JSON 的顶层路由字段。 */
@@ -261,6 +265,12 @@ extern ngx_module_t ngx_ai_aggregator_module;
  * 成功时返回 ngx_http_output_filter 的结果，由 content phase 负责 finalize。
  */
 ngx_int_t ngx_ai_aggregator_handler(ngx_http_request_t *r);
+
+/*
+ * 注册 $ai_* 变量（preconfiguration 回调）。
+ * 取值只读请求 ctx，不做解析；非 AI 请求返回 not_found。
+ */
+ngx_int_t ngx_ai_aggregator_add_variables(ngx_conf_t *cf);
 
 /*
  * 解析 ai_upstream <name> { ... } 块。
