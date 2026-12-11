@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NGINX_VERSION: "1.30.0"
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # nginx fork worker 且池内存按设计不释放，leak 检测只会产生噪音
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:symbolize=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: static + TLS
+            kind: static
+            tls: "on"
+            sanitize: "off"
+            features: upstream,auth,routing,models,stream,weights,ejection,discovery,metrics,variables,tls
+          - name: static, no TLS build
+            kind: static
+            tls: "off"
+            sanitize: "off"
+            features: upstream,auth,routing,models,stream,weights,ejection,discovery,metrics,variables
+          - name: dynamic + TLS
+            kind: dynamic
+            tls: "on"
+            sanitize: "off"
+            features: upstream,auth,routing,models,stream,weights,ejection,discovery,metrics,variables,tls
+          - name: static + TLS + ASan/UBSan
+            kind: static
+            tls: "on"
+            sanitize: "on"
+            features: upstream,auth,routing,models,stream,weights,ejection,discovery,metrics,variables,tls
+
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libpcre2-dev zlib1g-dev libssl-dev python3 openssl
+
+      - name: Fetch nginx source
+        run: |
+          set -euo pipefail
+          src="/tmp/nginx-${NGINX_VERSION}"
+          if [ -d "$src" ]; then
+            exit 0
+          fi
+          if curl -fsSL --retry 3 -o /tmp/nginx.tar.gz \
+              "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz"; then
+            tar -xzf /tmp/nginx.tar.gz -C /tmp
+          else
+            git clone --depth 1 --branch "release-${NGINX_VERSION}" \
+              https://github.com/nginx/nginx.git "$src"
+          fi
+
+      - name: Configure and build
+        env:
+          KIND: ${{ matrix.kind }}
+          TLS: ${{ matrix.tls }}
+          SANITIZE: ${{ matrix.sanitize }}
+        run: |
+          set -euo pipefail
+          src="/tmp/nginx-${NGINX_VERSION}"
+          ssl_flags=()
+          if [ "$TLS" = "on" ]; then
+            ssl_flags+=(--with-http_ssl_module)
+          fi
+          san_flags=()
+          if [ "$SANITIZE" = "on" ]; then
+            # nginx 核心对 null+0 调 memcpy（ngx_string.c），nonnull 检查是纯噪音
+            san_flags+=(
+              --with-cc-opt="-O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-sanitize=nonnull-attribute,returns-nonnull-attribute -fno-omit-frame-pointer -g"
+              --with-ld-opt="-fsanitize=address,undefined"
+            )
+          fi
+
+          cd "$src"
+          if [ "$KIND" = "static" ]; then
+            ./configure "${ssl_flags[@]}" "${san_flags[@]}" \
+              --add-module="$GITHUB_WORKSPACE"
+          else
+            ./configure --with-compat "${ssl_flags[@]}" \
+              --add-dynamic-module="$GITHUB_WORKSPACE"
+          fi
+          make -j"$(nproc)"
+
+          echo "NGINX_SRC=$src" >> "$GITHUB_ENV"
+
+      - name: Show build flags
+        run: "$NGINX_SRC/objs/nginx -V"
+
+      - name: Run integration tests
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          set -euo pipefail
+          args=(--nginx "$NGINX_SRC/objs/nginx" --features "$FEATURES")
+          if [ "${{ matrix.kind }}" = "dynamic" ]; then
+            shopt -s nullglob
+            sos=("$NGINX_SRC"/objs/*.so)
+            if [ "${#sos[@]}" -ne 1 ]; then
+              echo "expected exactly one dynamic module, found ${#sos[@]}" >&2
+              exit 1
+            fi
+            args+=(--module-so "${sos[0]}")
+          fi
+
+          # 时序/随机相关的用例在慢 runner 上偶发失败，重试一次
+          ok=0
+          for attempt in 1 2; do
+            echo "integration tests, attempt $attempt"
+            if python3 tests/run_tests.py "${args[@]}"; then
+              ok=1
+              break
+            fi
+            echo "::warning::attempt $attempt failed"
+            sleep 2
+          done
+          [ "$ok" -eq 1 ]
