@@ -22,8 +22,8 @@ ngx_module_srcs="$ngx_addon_dir/ngx_ai_aggregator_module.c \
 # 额外的头文件搜索路径（当前没有）
 ngx_module_incs=
 
-# 额外的依赖文件（当前没有）
-ngx_module_deps=
+# 额外的依赖文件：头文件变化时让所有模块 .o 重编
+ngx_module_deps="$ngx_addon_dir/ngx_ai_aggregator.h"
 
 # 额外链接的库（当前没有）
 ngx_module_libs=

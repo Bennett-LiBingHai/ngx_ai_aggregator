@@ -34,13 +34,14 @@ python3 tests/run_tests.py --nginx ... --keep -v
 | `discovery` | 自动发现填充共享快照（HTTP/HTTPS/chunked）；发现模型可路由但默认不在 `/v1/models` 列出；`auto_expose on` 时列出并按名去重（含单模型端点） |
 | `metrics` | `/metrics` 的请求/上游计数、耗时直方图、`up` 与发现 gauge |
 | `variables` | `$ai_provider/$ai_model/$ai_upstream_model/$ai_stream/$ai_status/$ai_ttfb` 在 access_log 中的取值 |
+| `client_auth` | `ai_client_key_file`：缺失/错误 key 401、allow_upstreams/allow_models 过滤、/v1/models 按客户端可见性裁剪 |
 | `tls` | https 上游：正确 CA、`ssl_verify off`、错误 CA、SNI 不匹配；含 HTTPS 发现 |
 
 例如全量功能：
 
 ```sh
 python3 tests/run_tests.py --nginx ... \
-    --features upstream,auth,routing,models,stream,weights,ejection,discovery,metrics,variables,tls
+    --features upstream,auth,routing,models,stream,weights,ejection,discovery,metrics,variables,client_auth,tls
 ```
 
 `tls` 需要 nginx 构建时带 `--with-http_ssl_module`；不需要 TLS 的构建会

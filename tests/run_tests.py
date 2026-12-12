@@ -52,6 +52,8 @@ BAD_MOCK = None
 TLS_MOCK = None
 NGINX_PORT = None
 NGINX_PROC = None
+CLIENT_PORT = None
+CLIENT_NGINX_PROC = None
 UPSTREAM_READY = False
 TLS_READY = False
 NGINX_HAS_SSL = False
@@ -83,7 +85,7 @@ def tail_log(path, lines=40):
     return "\n".join(text.splitlines()[-lines:])
 
 
-def http_request(method, path, body=None, headers=None, timeout=10):
+def http_request(method, path, body=None, headers=None, timeout=10, port=None):
     data = None
     if body is not None:
         data = json.dumps(body).encode() if isinstance(body, (dict, list)) else body
@@ -92,7 +94,8 @@ def http_request(method, path, body=None, headers=None, timeout=10):
     if headers:
         hdrs.update(headers)
 
-    conn = http.client.HTTPConnection("127.0.0.1", NGINX_PORT, timeout=timeout)
+    conn = http.client.HTTPConnection("127.0.0.1", port or NGINX_PORT,
+                                      timeout=timeout)
     try:
         conn.request(method, path, body=data, headers=hdrs)
         resp = conn.getresponse()
@@ -102,13 +105,14 @@ def http_request(method, path, body=None, headers=None, timeout=10):
         conn.close()
 
 
-def open_stream(path, body, headers=None, timeout=30):
+def open_stream(path, body, headers=None, timeout=30, port=None):
     data = json.dumps(body).encode()
     hdrs = {"Content-Type": "application/json"}
     if headers:
         hdrs.update(headers)
 
-    conn = http.client.HTTPConnection("127.0.0.1", NGINX_PORT, timeout=timeout)
+    conn = http.client.HTTPConnection("127.0.0.1", port or NGINX_PORT,
+                                      timeout=timeout)
     conn.request("POST", path, body=data, headers=hdrs)
     resp = conn.getresponse()
     return conn, resp
@@ -524,6 +528,74 @@ http {{
 """
 
 
+def _client_auth_config(mock_port, nginx_port):
+    """客户端鉴权专用实例：配置 ai_client_key_file，正常 API 面需要 key。"""
+    return _load_module_line() + f"""daemon off;
+worker_processes 1;
+error_log {WORKDIR}/client-error.log notice;
+pid {WORKDIR}/client-nginx.pid;
+
+events {{
+    worker_connections 64;
+}}
+
+http {{
+    access_log {WORKDIR}/client-access.log;
+
+    ai_key_file        {WORKDIR}/ai_keys.conf;
+    ai_client_key_file {WORKDIR}/ai_clients.conf;
+
+    ai_upstream mock {{
+        addr    http://127.0.0.1:{mock_port};
+        format  openai;
+        key_ref mock_key;
+        models  gpt-4o gpt-4o-mini short-alias=gpt-4o-2024-08-06;
+    }}
+
+    ai_upstream other {{
+        addr    http://127.0.0.1:{mock_port};
+        format  openai;
+        key_ref mock_key;
+        models  other-only;
+    }}
+
+    server {{
+        listen 127.0.0.1:{nginx_port};
+
+        location /ai/ {{
+            ai_aggregator           on;
+            ai_aggregator_prefix    /ai/v1/;
+            ai_aggregator_upstreams mock other;
+            client_max_body_size    1m;
+        }}
+
+        location = /health {{
+            ai_aggregator           on;
+            ai_aggregator_api       off;
+            ai_aggregator_health    on;
+            ai_aggregator_upstreams mock;
+        }}
+
+        location = /metrics {{
+            ai_aggregator           on;
+            ai_aggregator_api       off;
+            ai_aggregator_health    off;
+            ai_aggregator_metrics   on;
+            ai_aggregator_upstreams mock;
+        }}
+
+        location /admin/ {{
+            ai_aggregator           on;
+            ai_aggregator_api       off;
+            ai_aggregator_health    off;
+            ai_aggregator_admin     on;
+            ai_aggregator_upstreams mock;
+        }}
+    }}
+}}
+"""
+
+
 def _bad_config(body):
     return _load_module_line() + f"""daemon off;
 worker_processes 1;
@@ -552,20 +624,21 @@ def run_nginx_test(name, config_text):
     )
 
 
-def _wait_ready(timeout=10):
+def _wait_ready(timeout=10, proc=None, port=None):
+    proc = proc or NGINX_PROC
     deadline = time.monotonic() + timeout
     last = None
 
     while time.monotonic() < deadline:
-        if NGINX_PROC.poll() is not None:
-            out = NGINX_PROC.stdout.read() if NGINX_PROC.stdout else ""
+        if proc.poll() is not None:
+            out = proc.stdout.read() if proc.stdout else ""
             raise RuntimeError(
                 "nginx exited with %s\nstdout/stderr:\n%s\nerror.log:\n%s"
-                % (NGINX_PROC.returncode, out, tail_log(Path(WORKDIR) / "error.log"))
+                % (proc.returncode, out, tail_log(Path(WORKDIR) / "error.log"))
             )
 
         try:
-            status, _, _ = http_request("GET", "/health", timeout=1)
+            status, _, _ = http_request("GET", "/health", timeout=1, port=port)
             if status == 200:
                 return
         except Exception as exc:  # noqa: BLE001
@@ -617,6 +690,7 @@ def default_nginx():
 def setUpModule():
     global MOCK, BAD_MOCK, TLS_MOCK, NGINX_PORT, NGINX_PROC
     global UPSTREAM_READY, TLS_READY, NGINX_HAS_SSL, TLS_PORT, TLS_CA, TLS_OTHER_CA
+    global CLIENT_PORT, CLIENT_NGINX_PROC
 
     if not NGINX_BIN or not Path(NGINX_BIN).is_file():
         raise RuntimeError("nginx binary not found: %r" % NGINX_BIN)
@@ -664,6 +738,35 @@ def setUpModule():
     _wait_ready()
     UPSTREAM_READY = _probe_upstream()
 
+    # 客户端鉴权需要单独的实例：ai_client_key_file 是 http 级指令，
+    # 放到主实例上会让所有既有用例都要求 key。
+    if "client_auth" in FEATURES:
+        clients = Path(WORKDIR) / "ai_clients.conf"
+        clients.write_text(
+            "alice alice-secret allow_upstreams=mock "
+            "allow_models=gpt-4o,gpt-4o-mini,other-only scope=api,metrics\n"
+            "bob bob-secret\n"
+            "carol carol-secret scope=admin\n"
+        )
+        clients.chmod(0o600)
+
+        CLIENT_PORT = free_port()
+        cconfig = Path(WORKDIR) / "client-nginx.conf"
+        cconfig.write_text(_client_auth_config(mock_port, CLIENT_PORT))
+
+        check = run_nginx_test("client", cconfig.read_text())
+        if check.returncode != 0:
+            raise RuntimeError(
+                "nginx -t (client auth) failed\n%s\n%s"
+                % (check.stdout or "", check.stderr or "")
+            )
+
+        CLIENT_NGINX_PROC = subprocess.Popen(
+            [NGINX_BIN, "-p", str(WORKDIR) + "/", "-c", str(cconfig)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        _wait_ready(proc=CLIENT_NGINX_PROC, port=CLIENT_PORT)
+
     print(
         "\nharness: nginx=%s ssl=%s mock=127.0.0.1:%d bad_mock=127.0.0.1:%d "
         "features=%s upstream_ready=%s tls_ready=%s"
@@ -674,15 +777,16 @@ def setUpModule():
 
 
 def tearDownModule():
-    global NGINX_PROC, MOCK, BAD_MOCK, TLS_MOCK
+    global NGINX_PROC, MOCK, BAD_MOCK, TLS_MOCK, CLIENT_NGINX_PROC
 
-    if NGINX_PROC is not None and NGINX_PROC.poll() is None:
-        NGINX_PROC.terminate()
-        try:
-            NGINX_PROC.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            NGINX_PROC.kill()
-            NGINX_PROC.wait(timeout=5)
+    for proc in (NGINX_PROC, CLIENT_NGINX_PROC):
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
     if MOCK is not None:
         MOCK.shutdown()
@@ -735,6 +839,52 @@ class ConfigValidationTests(unittest.TestCase):
                 "ai_aggregator_upstreams nope; } }"
             ),
             'unknown ai_upstream "nope"',
+        )
+
+    def _clients_file(self, name, text, mode=0o600):
+        path = Path(WORKDIR) / name
+        path.write_text(text)
+        path.chmod(mode)
+        return path
+
+    def test_client_unknown_upstream(self):
+        path = self._clients_file(
+            "bad_clients_up.conf", "alice k allow_upstreams=nope\n")
+        self.assert_bad(
+            "client-unknown-upstream",
+            self.valid_provider
+            + f"ai_client_key_file {path}; " + self.server,
+            'unknown ai_upstream "nope"',
+        )
+
+    def test_client_open_permissions(self):
+        path = self._clients_file(
+            "bad_clients_perm.conf", "alice k\n", mode=0o644)
+        self.assert_bad(
+            "client-open-permissions",
+            self.valid_provider
+            + f"ai_client_key_file {path}; " + self.server,
+            "permissions must not allow group/other access",
+        )
+
+    def test_client_duplicate_key(self):
+        path = self._clients_file(
+            "bad_clients_dup.conf", "alice k\nbob k\n")
+        self.assert_bad(
+            "client-duplicate-key",
+            self.valid_provider
+            + f"ai_client_key_file {path}; " + self.server,
+            "duplicate key",
+        )
+
+    def test_client_unknown_scope(self):
+        path = self._clients_file(
+            "bad_clients_scope.conf", "alice k scope=api,bogus\n")
+        self.assert_bad(
+            "client-unknown-scope",
+            self.valid_provider
+            + f"ai_client_key_file {path}; " + self.server,
+            'unknown scope "bogus"',
         )
 
     def test_api_requires_upstreams(self):
@@ -1705,6 +1855,123 @@ class VariablesTests(FeatureTest):
         self.assertEqual(line, "-|-|-|-|-|-")
 
 
+class ClientAuthTests(FeatureTest):
+    """ai_client_key_file：内置客户端鉴权与 allow 列表。"""
+    feature = "client_auth"
+
+    def setUp(self):
+        super().setUp()
+        reset_mock()
+
+    def req(self, method, path, body=None, headers=None):
+        return http_request(method, path, body=body, headers=headers,
+                            port=CLIENT_PORT)
+
+    def test_missing_key(self):
+        status, headers, raw = self.req(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []})
+        self.assertEqual(status, 401, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "invalid_api_key")
+        self.assertEqual(header_value(headers, "WWW-Authenticate"), "Bearer")
+        self.assertEqual(mock_requests(), [])
+
+    def test_wrong_key(self):
+        status, _, raw = self.req(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"Authorization": "Bearer wrong"})
+        self.assertEqual(status, 401, raw)
+
+    def test_valid_key_and_no_leak(self):
+        status, _, raw = self.req(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"Authorization": "Bearer bob-secret"})
+        self.assertEqual(status, 200, raw)
+
+        obj = json.loads(raw)
+        self.assertEqual(json.loads(obj["_mock"]["body"])["model"], "gpt-4o")
+        self.assertEqual(_mock_header(obj, "Authorization"),
+                         "Bearer test-upstream-secret")
+
+    def test_allow_models(self):
+        status, _, raw = self.req(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "short-alias", "messages": []},
+            headers={"Authorization": "Bearer alice-secret"})
+        self.assertEqual(status, 403, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "permission_denied")
+        self.assertEqual(mock_requests(), [])
+
+    def test_allow_upstreams(self):
+        status, _, raw = self.req(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "other-only", "messages": []},
+            headers={"Authorization": "Bearer alice-secret"})
+        self.assertEqual(status, 403, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "permission_denied")
+
+    def test_models_listing_filtered(self):
+        status, _, raw = self.req(
+            "GET", "/ai/v1/models",
+            headers={"Authorization": "Bearer alice-secret"})
+        self.assertEqual(status, 200, raw)
+        ids = {m["id"] for m in json.loads(raw)["data"]}
+        self.assertEqual(ids, {"gpt-4o", "gpt-4o-mini"})
+
+    def test_models_listing_unrestricted(self):
+        status, _, raw = self.req(
+            "GET", "/ai/v1/models",
+            headers={"Authorization": "Bearer bob-secret"})
+        self.assertEqual(status, 200, raw)
+        ids = {m["id"] for m in json.loads(raw)["data"]}
+        self.assertEqual(
+            ids, {"gpt-4o", "gpt-4o-mini", "short-alias", "other-only"})
+
+    def test_health_needs_no_key(self):
+        status, _, raw = http_request("GET", "/health", port=CLIENT_PORT)
+        self.assertEqual(status, 200, raw)
+
+    def test_metrics_requires_scoped_key(self):
+        status, _, raw = self.req("GET", "/metrics")
+        self.assertEqual(status, 401, raw)
+
+        status, _, raw = self.req(
+            "GET", "/metrics",
+            headers={"Authorization": "Bearer bob-secret"})
+        self.assertEqual(status, 401, raw)
+
+        status, headers, raw = self.req(
+            "GET", "/metrics",
+            headers={"Authorization": "Bearer alice-secret"})
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(headers.get("Content-Type", "").startswith("text/plain"))
+
+    def test_admin_requires_scoped_key(self):
+        status, _, raw = self.req("GET", "/admin/status")
+        self.assertEqual(status, 401, raw)
+
+        status, _, raw = self.req(
+            "GET", "/admin/status",
+            headers={"Authorization": "Bearer bob-secret"})
+        self.assertEqual(status, 401, raw)
+
+        status, _, raw = self.req(
+            "GET", "/admin/status",
+            headers={"Authorization": "Bearer carol-secret"})
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["module"], "ngx_ai_aggregator")
+
+    def test_scopes_are_separate(self):
+        # carol 只有 admin scope，不能调 API
+        status, _, raw = self.req(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"Authorization": "Bearer carol-secret"})
+        self.assertEqual(status, 401, raw)
+
+
 # ---------------------------------------------------------------------- main
 
 def main():
@@ -1716,7 +1983,8 @@ def main():
     parser.add_argument("--features", default="",
                         help="comma separated: "
                              "upstream,auth,routing,models,stream,weights,"
-                             "ejection,discovery,metrics,variables,tls")
+                             "ejection,discovery,metrics,variables,"
+                             "client_auth,tls")
     parser.add_argument("--keep", action="store_true",
                         help="keep the temporary workdir even on success")
     parser.add_argument("-v", "--verbose", action="store_true")

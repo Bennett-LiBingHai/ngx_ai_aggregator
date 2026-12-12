@@ -9,13 +9,7 @@
  *   - content handler：/health、/healthz、/metrics、/admin 只读端点
  *   - $ai_* 变量：provider/model/stream/status/ttfb
  *
- * TODO（按 docs/ai聚合模块架构设计.md）：
- *   - https / SSL 上下文
- *   - 请求体 JSON 解析、model 提取与别名改写
- *   - 多 provider 路由（alias + 权重 + 被动摘除）
- *   - SSE / chunked 流式响应
- *   - 自动发现（worker timer + 异步 HTTP + 共享区）
- *   - admin 实际内容
+ * TODO：usage 解析 / usage 指标、/v1/realtime、/admin 动态上游（v3）。
  */
 
 
@@ -73,6 +67,20 @@ static ngx_int_t ngx_ai_init_upstream_conf(ngx_conf_t *cf,
 /* 读取 ai_key_file，解析 key_ref 并把实际 key 填进 provider。 */
 static char *ngx_ai_read_key_file(ngx_conf_t *cf,
     ngx_ai_aggregator_main_conf_t *amcf);
+
+/* 读取 ai_client_key_file，解析内置客户端 key 与 allow 列表。 */
+static char *ngx_ai_read_client_key_file(ngx_conf_t *cf,
+    ngx_ai_aggregator_main_conf_t *amcf);
+
+/* 解析 allow_upstreams/allow_models 的逗号分隔列表。 */
+static ngx_array_t *ngx_ai_parse_client_list(ngx_conf_t *cf,
+    ngx_str_t *path, ngx_uint_t lineno, u_char *val, size_t len,
+    ngx_uint_t validate_upstreams, ngx_ai_aggregator_main_conf_t *amcf,
+    ngx_int_t *ok);
+
+/* 解析 scope=api,metrics,admin（all 表示全部）。 */
+static ngx_uint_t ngx_ai_parse_client_scope(ngx_conf_t *cf, ngx_str_t *path,
+    ngx_uint_t lineno, u_char *val, size_t len, ngx_int_t *ok);
 
 /* 把 provider 的原始 models 声明解析成 alias/real。 */
 static char *ngx_ai_parse_models(ngx_conf_t *cf, ngx_ai_provider_t *p);
@@ -555,6 +563,12 @@ ngx_ai_aggregator_create_main_conf(ngx_conf_t *cf)
         return NULL;
     }
 
+    /* ai_client_key_file 解析后的客户端 key */
+    amcf->clients = ngx_array_create(cf->pool, 8, sizeof(ngx_ai_client_t));
+    if (amcf->clients == NULL) {
+        return NULL;
+    }
+
     /* 全局超时/上限：未设置时由 init_main_conf 填默认 */
     amcf->connect_timeout           = NGX_CONF_UNSET_MSEC;
     amcf->send_timeout              = NGX_CONF_UNSET_MSEC;
@@ -886,6 +900,11 @@ ngx_ai_aggregator_init_main_conf(ngx_conf_t *cf, void *conf)
 
     /* 读取凭据文件，把 provider 的 key_ref 解析成实际 key */
     if (ngx_ai_read_key_file(cf, amcf) != NGX_CONF_OK) {
+        return NGX_CONF_ERROR;
+    }
+
+    /* 读取内置客户端 key 文件（配置了才启用客户端鉴权） */
+    if (ngx_ai_read_client_key_file(cf, amcf) != NGX_CONF_OK) {
         return NGX_CONF_ERROR;
     }
 
@@ -1797,6 +1816,487 @@ ngx_ai_read_key_file(ngx_conf_t *cf, ngx_ai_aggregator_main_conf_t *amcf)
         /* provider 只保存指针，实际内容在 cycle pool 的 key 记录里 */
         p->key = k->value;
     }
+
+    return NGX_CONF_OK;
+
+failed:
+
+    ngx_memzero(buf, (size_t) size);
+
+    return NGX_CONF_ERROR;
+}
+
+
+/*
+ * 解析 allow_upstreams/allow_models 的值：逗号分隔的名字。
+ * ok 置 0 表示出错（已打印日志）。
+ */
+static ngx_array_t *
+ngx_ai_parse_client_list(ngx_conf_t *cf, ngx_str_t *path, ngx_uint_t lineno,
+    u_char *val, size_t len, ngx_uint_t validate_upstreams,
+    ngx_ai_aggregator_main_conf_t *amcf, ngx_int_t *ok)
+{
+    ngx_array_t  *list;   /* 解析结果 */
+    ngx_str_t    *item;   /* 新加入的项 */
+    ngx_str_t     name;   /* 待校验的上游名 */
+    u_char       *p;      /* 游标 */
+    u_char       *end;    /* 值结尾 */
+    u_char       *start;  /* 当前名字起点 */
+    u_char       *comma;  /* 下一个逗号 */
+
+    *ok = 1;
+
+    list = ngx_array_create(cf->pool, 4, sizeof(ngx_str_t));
+    if (list == NULL) {
+        *ok = 0;
+        return NULL;
+    }
+
+    p = val;
+    end = val + len;
+
+    for ( ;; ) {
+        comma = ngx_strlchr(p, end, ',');
+        start = p;
+        p = comma ? comma : end;
+
+        if (p == start) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "ai_client_key_file \"%V\" line %ui: "
+                               "empty name in allow list", path, lineno);
+            *ok = 0;
+            return NULL;
+        }
+
+        if (validate_upstreams) {
+            name.data = start;
+            name.len = p - start;
+
+            if (ngx_ai_find_provider(amcf, &name) == NULL) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "ai_client_key_file \"%V\" line %ui: "
+                                   "unknown ai_upstream \"%V\"", path, lineno,
+                                   &name);
+                *ok = 0;
+                return NULL;
+            }
+        }
+
+        item = ngx_array_push(list);
+        if (item == NULL) {
+            *ok = 0;
+            return NULL;
+        }
+
+        item->len = p - start;
+        item->data = ngx_pnalloc(cf->pool, item->len);
+        if (item->data == NULL) {
+            *ok = 0;
+            return NULL;
+        }
+
+        ngx_memcpy(item->data, start, item->len);
+
+        if (comma == NULL) {
+            break;
+        }
+
+        p = comma + 1;
+    }
+
+    return list;
+}
+
+
+/*
+ * 解析 scope 值：api / metrics / admin 的逗号组合，all 表示全部。
+ * 值为空或含未知项时 ok 置 0。
+ */
+static ngx_uint_t
+ngx_ai_parse_client_scope(ngx_conf_t *cf, ngx_str_t *path, ngx_uint_t lineno,
+    u_char *val, size_t len, ngx_int_t *ok)
+{
+    ngx_uint_t  scope;  /* 解析出的位组合 */
+    u_char     *p;      /* 游标 */
+    u_char     *end;    /* 值结尾 */
+    u_char     *seg;    /* 当前段起点 */
+    u_char     *comma;  /* 下一个逗号 */
+    ngx_str_t   name;   /* 未知项，用于报错 */
+
+    *ok = 1;
+    scope = 0;
+
+    p = val;
+    end = val + len;
+
+    for ( ;; ) {
+        comma = ngx_strlchr(p, end, ',');
+        seg = p;
+        p = comma ? comma : end;
+
+        if (p == seg) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "ai_client_key_file \"%V\" line %ui: "
+                               "empty scope", path, lineno);
+            *ok = 0;
+            return 0;
+        }
+
+        if ((size_t) (p - seg) == sizeof("api") - 1
+            && ngx_strncmp(seg, "api", sizeof("api") - 1) == 0)
+        {
+            scope |= NGX_AI_SCOPE_API;
+
+        } else if ((size_t) (p - seg) == sizeof("metrics") - 1
+                   && ngx_strncmp(seg, "metrics",
+                                  sizeof("metrics") - 1) == 0)
+        {
+            scope |= NGX_AI_SCOPE_METRICS;
+
+        } else if ((size_t) (p - seg) == sizeof("admin") - 1
+                   && ngx_strncmp(seg, "admin", sizeof("admin") - 1) == 0)
+        {
+            scope |= NGX_AI_SCOPE_ADMIN;
+
+        } else if ((size_t) (p - seg) == sizeof("all") - 1
+                   && ngx_strncmp(seg, "all", sizeof("all") - 1) == 0)
+        {
+            scope |= NGX_AI_SCOPE_ALL;
+
+        } else {
+            name.data = seg;
+            name.len = p - seg;
+
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "ai_client_key_file \"%V\" line %ui: "
+                               "unknown scope \"%V\"", path, lineno, &name);
+            *ok = 0;
+            return 0;
+        }
+
+        if (comma == NULL) {
+            break;
+        }
+
+        p = comma + 1;
+    }
+
+    return scope;
+}
+
+
+/*
+ * 读取并解析 ai_client_key_file。
+ *
+ * 格式：<client_id> <key> [allow_upstreams=a,b] [allow_models=x,y]
+ * 空行和 # 开头的行忽略。文件含客户端 key，要求 group/other 无权限。
+ * 配置了该指令时，所有走 API prefix 的请求都必须带合法 key。
+ */
+static char *
+ngx_ai_read_client_key_file(ngx_conf_t *cf,
+    ngx_ai_aggregator_main_conf_t *amcf)
+{
+    ngx_file_info_t    fi;      /* 文件 stat 结果 */
+    ngx_file_t         file;    /* ngx_read_file 用的文件对象 */
+    ngx_ai_client_t   *c;       /* 新客户端记录 */
+    ngx_ai_client_t   *clients; /* 已解析的客户端数组首元素 */
+    ngx_array_t       *list;    /* allow 列表解析结果 */
+
+    ngx_fd_t            fd;     /* 文件描述符 */
+    ngx_str_t           path;   /* NUL 结尾的路径副本 */
+    u_char             *buf;    /* 文件内容缓冲区 */
+    u_char             *line;   /* 当前行起点 */
+    u_char             *last;   /* 文件内容结尾 */
+    u_char             *end;    /* 当前行结尾（去 CR/空白后） */
+    u_char             *next;   /* 下一行起点 */
+    u_char             *nl;     /* 换行符位置 */
+    u_char             *p;      /* 分词游标 */
+    u_char             *tok[8]; /* 当前行各 token 起点 */
+    size_t              toklen[8]; /* 当前行各 token 长度 */
+
+    ssize_t             n;      /* 实际读取字节数 */
+    off_t               size;   /* 文件大小 */
+    ngx_uint_t          i;      /* token 下标 */
+    ngx_uint_t          j;      /* 已解析客户端下标 */
+    ngx_uint_t          lineno; /* 行号，用于报错 */
+    ngx_uint_t          ntok;   /* 当前行 token 数 */
+    ngx_uint_t          scope_opt; /* 本行解析出的 scope，0 = 用默认 */
+    ngx_int_t           ok;     /* 列表解析结果 */
+    ngx_str_t           opt;    /* 未知选项名，用于报错 */
+
+    if (amcf->client_key_file.len == 0) {
+        return NGX_CONF_OK;
+    }
+
+    path.len = amcf->client_key_file.len;
+    path.data = ngx_pnalloc(cf->pool, path.len + 1);
+    if (path.data == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    ngx_cpystrn(path.data, amcf->client_key_file.data, path.len + 1);
+
+    if (ngx_file_info(path.data, &fi) == NGX_FILE_ERROR) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, ngx_errno,
+                           "ai_client_key_file \"%V\": stat() failed", &path);
+        return NGX_CONF_ERROR;
+    }
+
+    if (!ngx_is_file(&fi)) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "ai_client_key_file \"%V\" is not a regular file",
+                           &path);
+        return NGX_CONF_ERROR;
+    }
+
+    if (fi.st_mode & 0077) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "ai_client_key_file \"%V\": permissions must not "
+                           "allow group/other access", &path);
+        return NGX_CONF_ERROR;
+    }
+
+    if (fi.st_uid != geteuid()) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "ai_client_key_file \"%V\" is not owned by the "
+                           "running user", &path);
+    }
+
+    size = fi.st_size;
+
+    if (size <= 0) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "ai_client_key_file \"%V\" is empty; all API "
+                           "requests will be rejected", &path);
+        return NGX_CONF_OK;
+    }
+
+    buf = ngx_pnalloc(cf->pool, (size_t) size + 1);
+    if (buf == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    fd = ngx_open_file(path.data, NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
+    if (fd == NGX_INVALID_FILE) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, ngx_errno,
+                           "ai_client_key_file \"%V\": open() failed", &path);
+        return NGX_CONF_ERROR;
+    }
+
+    ngx_memzero(&file, sizeof(ngx_file_t));
+    file.fd = fd;
+    file.name = path;
+    file.log = cf->log;
+
+    n = ngx_read_file(&file, buf, (size_t) size, 0);
+
+    ngx_close_file(fd);
+
+    if (n == NGX_ERROR || n != (ssize_t) size) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "ai_client_key_file \"%V\": read failed", &path);
+        return NGX_CONF_ERROR;
+    }
+
+    buf[size] = '\0';
+
+    line = buf;
+    last = buf + size;
+    lineno = 0;
+
+    while (line < last) {
+        lineno++;
+
+        nl = ngx_strlchr(line, last, '\n');
+        next = nl ? nl + 1 : last;
+        end = nl ? nl : last;
+
+        while (end > line
+               && (end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t'))
+        {
+            end--;
+        }
+
+        while (line < end && (*line == ' ' || *line == '\t')) {
+            line++;
+        }
+
+        if (line == end || *line == '#') {
+            line = next;
+            continue;
+        }
+
+        /* 按空白切分，token 数上限 8 */
+        ntok = 0;
+        p = line;
+
+        while (p < end) {
+            while (p < end && (*p == ' ' || *p == '\t')) {
+                p++;
+            }
+
+            if (p == end || *p == '#') {
+                break;
+            }
+
+            if (ntok == sizeof(tok) / sizeof(tok[0])) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "ai_client_key_file \"%V\" line %ui: "
+                                   "too many fields", &path, lineno);
+                goto failed;
+            }
+
+            tok[ntok] = p;
+            while (p < end && *p != ' ' && *p != '\t') {
+                p++;
+            }
+            toklen[ntok] = p - tok[ntok];
+            ntok++;
+        }
+
+        if (ntok == 0) {
+            line = next;
+            continue;
+        }
+
+        if (ntok < 2) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "ai_client_key_file \"%V\" line %ui: expected "
+                               "<client_id> <key>", &path, lineno);
+            goto failed;
+        }
+
+        /* 客户端标识与 key 都不能重复 */
+        clients = amcf->clients->elts;
+
+        for (j = 0; j < amcf->clients->nelts; j++) {
+            if (clients[j].client_id.len == toklen[0]
+                && ngx_strncmp(clients[j].client_id.data, tok[0],
+                               toklen[0]) == 0)
+            {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "ai_client_key_file \"%V\" line %ui: "
+                                   "duplicate client \"%V\"", &path, lineno,
+                                   &clients[j].client_id);
+                goto failed;
+            }
+
+            if (clients[j].key.len == toklen[1]
+                && ngx_strncmp(clients[j].key.data, tok[1], toklen[1]) == 0)
+            {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "ai_client_key_file \"%V\" line %ui: "
+                                   "duplicate key", &path, lineno);
+                goto failed;
+            }
+        }
+
+        c = ngx_array_push(amcf->clients);
+        if (c == NULL) {
+            goto failed;
+        }
+
+        ngx_memzero(c, sizeof(ngx_ai_client_t));
+
+        scope_opt = 0;
+
+        c->client_id.len = toklen[0];
+        c->client_id.data = ngx_pnalloc(cf->pool, toklen[0]);
+        if (c->client_id.data == NULL) {
+            goto failed;
+        }
+        ngx_memcpy(c->client_id.data, tok[0], toklen[0]);
+
+        c->key.len = toklen[1];
+        c->key.data = ngx_pnalloc(cf->pool, toklen[1]);
+        if (c->key.data == NULL) {
+            goto failed;
+        }
+        ngx_memcpy(c->key.data, tok[1], toklen[1]);
+
+        for (i = 2; i < ntok; i++) {
+            static const char  up[] = "allow_upstreams=";
+            static const char  mo[] = "allow_models=";
+            static const char  sc[] = "scope=";
+
+            if (toklen[i] > sizeof(up) - 1
+                && ngx_strncmp(tok[i], up, sizeof(up) - 1) == 0)
+            {
+                if (c->allow_upstreams != NULL) {
+                    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                       "ai_client_key_file \"%V\" line %ui: "
+                                       "duplicate allow_upstreams",
+                                       &path, lineno);
+                    goto failed;
+                }
+
+                list = ngx_ai_parse_client_list(cf, &path, lineno,
+                                                tok[i] + sizeof(up) - 1,
+                                                toklen[i] - (sizeof(up) - 1),
+                                                1, amcf, &ok);
+                if (!ok) {
+                    goto failed;
+                }
+
+                c->allow_upstreams = list;
+
+            } else if (toklen[i] > sizeof(mo) - 1
+                       && ngx_strncmp(tok[i], mo, sizeof(mo) - 1) == 0)
+            {
+                if (c->allow_models != NULL) {
+                    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                       "ai_client_key_file \"%V\" line %ui: "
+                                       "duplicate allow_models",
+                                       &path, lineno);
+                    goto failed;
+                }
+
+                list = ngx_ai_parse_client_list(cf, &path, lineno,
+                                                tok[i] + sizeof(mo) - 1,
+                                                toklen[i] - (sizeof(mo) - 1),
+                                                0, amcf, &ok);
+                if (!ok) {
+                    goto failed;
+                }
+
+                c->allow_models = list;
+
+            } else if (toklen[i] > sizeof(sc) - 1
+                       && ngx_strncmp(tok[i], sc, sizeof(sc) - 1) == 0)
+            {
+                if (scope_opt != 0) {
+                    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                       "ai_client_key_file \"%V\" line %ui: "
+                                       "duplicate scope", &path, lineno);
+                    goto failed;
+                }
+
+                scope_opt = ngx_ai_parse_client_scope(
+                                cf, &path, lineno, tok[i] + sizeof(sc) - 1,
+                                toklen[i] - (sizeof(sc) - 1), &ok);
+                if (!ok) {
+                    goto failed;
+                }
+
+            } else {
+                opt.data = tok[i];
+                opt.len = toklen[i];
+
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "ai_client_key_file \"%V\" line %ui: "
+                                   "unknown option \"%V\"", &path, lineno,
+                                   &opt);
+                goto failed;
+            }
+        }
+
+        /* 没写 scope 的客户端只能访问 API 面 */
+        c->scope = scope_opt ? scope_opt : NGX_AI_SCOPE_API;
+
+        line = next;
+    }
+
+    ngx_memzero(buf, (size_t) size);
 
     return NGX_CONF_OK;
 

@@ -150,13 +150,30 @@ typedef struct {
   ngx_str_t value; /* 实际 key，仅内存保存 */
 } ngx_ai_key_t;
 
+/* 客户端 key 可授权的端点范围；scope 字段是这些位的组合。 */
+#define NGX_AI_SCOPE_API     0x1 /* /v1 下的 API 请求 */
+#define NGX_AI_SCOPE_METRICS 0x2 /* /metrics */
+#define NGX_AI_SCOPE_ADMIN   0x4 /* /admin/ */
+#define NGX_AI_SCOPE_ALL     (NGX_AI_SCOPE_API | NGX_AI_SCOPE_METRICS \
+                              | NGX_AI_SCOPE_ADMIN)
+
+/* ai_client_key_file 中的一条客户端记录。 */
+typedef struct {
+  ngx_str_t client_id;          /* 客户端标识，仅用于排障日志 */
+  ngx_str_t key;                /* 客户端 key */
+  ngx_uint_t scope;             /* NGX_AI_SCOPE_* 位组合，默认 API */
+  ngx_array_t *allow_upstreams; /* ngx_str_t[]：允许的 provider；NULL = 不限制 */
+  ngx_array_t *allow_models;    /* ngx_str_t[]：允许的模型名；NULL = 不限制 */
+} ngx_ai_client_t;
+
 /* http 级主配置：所有 provider 和全局默认值。 */
 typedef struct {
   ngx_array_t *providers; /* ngx_ai_provider_t*[]，声明顺序 */
 
   ngx_str_t key_file;        /* ai_key_file 路径 */
   ngx_array_t *keys;         /* ngx_ai_key_t[]，解析后的凭据 */
-  ngx_str_t client_key_file; /* v1.5 客户端 key 文件路径 */
+  ngx_str_t client_key_file; /* ai_client_key_file 路径；空表示不做客户端鉴权 */
+  ngx_array_t *clients;      /* ngx_ai_client_t[]，解析后的客户端 key */
 
   time_t created; /* /v1/models 返回的 created：配置加载时固定 */
 
@@ -214,6 +231,7 @@ typedef struct {
 /* 单请求上下文：保存选中 provider、状态行解析状态和请求特征。 */
 typedef struct {
   ngx_ai_provider_t *provider; /* 本次请求选中的 provider */
+  ngx_ai_client_t *client;     /* 通过鉴权的客户端；NULL 表示未启用客户端鉴权 */
   ngx_http_status_t status;    /* 上游状态行解析状态 */
   ngx_http_chunked_t chunked;  /* 非缓冲 chunked 解析状态 */
   ngx_str_t alias;             /* 客户端请求的模型别名（$ai_model） */

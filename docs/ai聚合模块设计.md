@@ -176,7 +176,7 @@
 | `ai_models_fetch_max_size` | 4m | v1.5 | 单次发现整个响应的缓冲上限；超过则丢弃本轮结果并走重试逻辑。仅 http 级，provider 不可覆盖 |
 | `ai_models_stale_ttl` | 3600s | v1.5 | 某 provider 距上一次成功拉取模型列表超过此时长，其共享快照即视为 stale（继续用旧列表服务，只影响 readiness 和指标）；状态在读取时按 `last_success` 派生；0 = 不判 stale。provider 内 `models_stale_ttl` 可覆盖 |
 | `ai_models_auto_expose on\|off` | off | v1.5 | 是否把发现到的模型也列入 `/v1/models`；开启后可见集合 = 静态 alias ∪ 发现模型，按名去重。provider 内 `models_auto_expose` 可覆盖 |
-| `ai_client_key_file <path>` | — | v1.5 | 预留：内置客户端鉴权（客户端 key → 允许的 provider）的 key 文件；当前只解析路径、尚未实现鉴权，见 §6.1 |
+| `ai_client_key_file <path>` | — | v1.5 | 内置客户端鉴权：格式 `<client_id> <key> [scope=api,metrics,admin] [allow_upstreams=...] [allow_models=...]`；配置后对应端点必须带 `Authorization: Bearer <key>`，见 §6.1 |
 
 其中 `ai_upstream_max_response`、`ai_request_max_json`、`ai_usage_tracking` 计划在 v1.5 支持 location 级覆盖（location 值优先，例如对大上传接口单独放宽）；当前实现只有 http 级配置。
 
@@ -292,7 +292,15 @@ location /ai/ {
 ai_client_key_file /etc/nginx/ai_clients.conf;
 ```
 
-格式：`<client_id> <key> [allow_upstreams=...] [allow_models=...]`。内置 key 同样 master 读取、600 语义、日志脱敏；配额/计费仍不在模块内做。
+格式：`<client_id> <key> [scope=...] [allow_upstreams=...] [allow_models=...]`。内置 key 同样 master 读取、600 语义、日志脱敏；配额/计费仍不在模块内做。
+
+实现约定：
+
+- 配置该指令后，所有走 `ai_aggregator_prefix` 的请求必须带 `Authorization: Bearer <key>`；缺失或无效返回 401 `invalid_api_key`（带 `WWW-Authenticate: Bearer`）。
+- `scope` 是逗号分隔的授权范围：`api`、`metrics`、`admin`，`all` 表示三者全开；**默认 `api`**。`/metrics` 要求 `metrics` 位，`/admin/` 要求 `admin` 位；范围不匹配按 401 处理。`/health`、`/healthz` 始终免鉴权（探针不能依赖凭据）。
+- `allow_upstreams` / `allow_models` 是逗号分隔的精确名单，省略表示不限制；命中模型但客户端无权使用该 provider 或模型名时返回 403 `permission_denied`。
+- `/v1/models` 与 `/v1/models/{model}` 按客户端可见性裁剪，不列出无权使用的模型。
+- key 用长度无关比较；日志和 admin 响应中不出现 key。未配置 `ai_client_key_file` 时 `/metrics`、`/admin` 不做内置鉴权，仍应配 `allow/deny` 或独立端口。
 
 ### 6.2 健康检查
 

@@ -115,7 +115,7 @@ clcf->handler = ngx_ai_aggregator_handler;
 > chunked 解码、无状态加权随机选路、共享区被动摘除，以及 https/TLS
 > （SNI、证书校验、ssl_verify off），以及自动发现（HTTP/HTTPS 拉取、共享快照、
 > 路由接入、`auto_expose` 可见集合、stale readiness、指标、`$ai_*` 变量、
-> `/admin` 只读端点）。剩余 TTFB/usage 指标等。
+> `/admin` 只读端点、`ai_client_key_file` 客户端鉴权）。剩余 TTFB/usage 指标等。
 
 ---
 
@@ -758,7 +758,7 @@ for (retry = 0; retry < 3; retry++) {
 
 1. **key 隔离**：只在 master 的 cycle pool；worker 不打开文件；不进共享区、日志、admin、core dump（建议文档提示 `worker_rlimit_core` 谨慎）。
 2. **客户端凭据**：上游请求构造时无条件删除客户端 `Authorization`/`api-key`/`x-api-key`/`x-goog-api-key`；不要因为"看起来像上游 key"就放行。
-3. **客户端鉴权**：v1 由 nginx `auth_request`/`auth_basic`/mTLS/`allow+deny` 负责；模块不提供匿名可用性保证。v1.5 的内置 `ai_client_key_file` 同样 master 读取、日志脱敏。
+3. **客户端鉴权**：v1 由 nginx `auth_request`/`auth_basic`/mTLS/`allow+deny` 负责；模块不提供匿名可用性保证。内置 `ai_client_key_file` 已实现：master 读取、600 语义、日志脱敏、key 长度无关比较、`scope`（api/metrics/admin）授权、401/403 与 `/v1/models` 可见性裁剪；`/health`、`/healthz` 始终免鉴权。
 4. **TLS**：`ssl_verify` 默认 on；`ssl_verify off` 配置期 WARN；`upstream://` + https 必须显式 `ssl_server_name`。
 5. **admin**：只读、单独端口、`allow/deny`；响应中不出现 key、不出现上游响应体。
 6. **错误信息**：不回显上游 URL、内部 IP、证书细节、key。
