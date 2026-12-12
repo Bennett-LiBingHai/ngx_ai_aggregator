@@ -245,7 +245,7 @@ openai_east     sk-yyyyyyyy
 
 - **master 在配置解析期读取**，fork 后 worker 继承；worker 不碰文件。
 - 权限：文件不得有 group/other 权限（`st_mode & 0077 == 0`），属主应为运行 master 的用户。**不要求必须是 root**——容器/非 root 镜像下 nginx master 通常不是 root。
-- **不做 mtime 热加载**：key 轮换走 `nginx -s reload`。worker 读 root:600 文件在权限上就不成立，跨 worker 同步 key 也没有标准机制。
+- **不做 mtime 热加载**：key 轮换走 `nginx -s reload`。worker 读 root:600 文件在权限上就不成立，跨 worker 同步 key 也没有标准机制。（客户端 key 的热加载/动态注册见 §12.2，未排期。）
 - 日志、错误信息、`/admin` 响应中**绝不出现 key**；配置解析失败只打印 ref 名和路径。
 
 ### 5.2 自动发现（v1.5）
@@ -398,9 +398,10 @@ ai_client_key_file /etc/nginx/ai_clients.conf;
 | `$ai_stream` | `0/1` |
 | `$ai_status` | 最终返回给客户端的状态码 |
 | `$ai_ttfb` | 上游首块数据耗时（ms）；流式即首 token 块，非流式等于完整响应耗时 |
+| `$ai_client` | 通过内置鉴权的客户端标识（`ai_client_key_file` 的 `client_id`）；未启用鉴权或未通过时为 `-` |
 | `$ai_usage_input_tokens` / `$ai_usage_output_tokens` | 仅 `ai_usage_tracking on` 且上游返回 usage 时有值 |
 
-非 AI 请求上变量为空（日志里显示 `-`）。建议 access_log 至少包含 `$request_id`、`$ai_provider`、`$ai_model`、`$ai_stream`、`$ai_status`、`$ai_ttfb`、`$body_bytes_sent`。流式的 `$ai_ttfb` 只能在 non-buffered 路径上测（响应头到达 ≠ 首 token 到达，不要用 `u->state->header_time` 冒充）。
+非 AI 请求上变量为空（日志里显示 `-`）。建议 access_log 至少包含 `$request_id`、`$ai_client`、`$ai_provider`、`$ai_model`、`$ai_stream`、`$ai_status`、`$ai_ttfb`、`$body_bytes_sent`。流式的 `$ai_ttfb` 只能在 non-buffered 路径上测（响应头到达 ≠ 首 token 到达，不要用 `u->state->header_time` 冒充）。
 
 ### 8.2 指标（`ai_aggregator_metrics on`）
 
@@ -637,6 +638,7 @@ v1 不允许通过 `/admin` 增删上游或改配置（v3 再设计持久化语�
 | **v2.5** | `key_source vault\|kms`（替换 `key_ref` 的解析后端） | `key_ref` 语义不变 |
 | **v3** | `/v1/realtime` WS、`/admin` 动态上游增删 | 静态配置路径不变 |
 | **可选（未排期）** | 连接阶段安全 failover（`ai_upstream_retry` / `ai_upstream_retry_tries`） | 默认关闭，行为同 v1 |
+| **可选（未排期）** | 客户端 key 热加载/动态注册（见 §12.2）；当前变更需 reload | 静态 `ai_client_key_file` 语义不变 |
 
 **关键不变量**：
 
@@ -646,7 +648,7 @@ v1 不允许通过 `/admin` 增删上游或改配置（v3 再设计持久化语�
 4. 凭据与上游定义分离（`key_ref` + `ai_key_file`），release 构建禁用内联 `key`。
 5. 自动发现默认不对外列出（`auto_expose off`），但发现的模型可用于路由；`auto_expose on` 时列入 `/v1/models` 并去重。
 6. `ai_upstream` 只允许出现在 `http` 级；用 `include` 拆文件，在 `init_main_conf` 统一校验。
-7. key 轮换与配置变更统一走 `nginx -s reload`；不做 mtime 热加载。
+7. key 轮换与配置变更统一走 `nginx -s reload`；不做 mtime 热加载（客户端 key 热加载见 §12.2，未排期）。
 
 ### 12.1 可选里程碑：连接阶段 failover
 
@@ -655,6 +657,30 @@ v1 不允许通过 `/admin` 增删上游或改配置（v3 再设计持久化语�
 - 上游已返回响应头、流式已发出首字节、或请求体已开始发送 → 一律不重试。
 - 同一请求内记录已尝试的候选，避免重复选同一个 provider。
 - 拟用指令：`ai_upstream_retry on|off`（默认 off）、`ai_upstream_retry_tries <n>`（默认 1）。
+
+### 12.2 可选里程碑：客户端 key 热加载 / 动态注册
+
+**问题**：`ai_client_key_file`（以及 `ai_key_file`）在 master 的 `init_main_conf` 一次性读取，
+新增用户或轮换 token 必须改文件并 `nginx -s reload`。reload 本身是平滑的（监听 socket 不断、
+旧 worker 处理完存量请求后退出），低频变更没问题；但两类场景不合适：
+
+- **自助注册/频繁轮换**：每次变更都触发 worker churn；长 SSE 连接会把旧 worker 拖到流结束。
+- **规模变大**：请求期对 clients 表是线性扫描（常量时间比较），client 数上千后每请求 CPU 线性上涨。
+
+**拟方案（未排期，默认关闭）**：
+
+1. **共享区 + mtime 轮询**：clients 表放进独立 shared zone；worker 周期性 `stat()` key 文件，
+   mtime/ino 变化时在 worker 内解析并校验（保留 600 语义），用与发现快照相同的 seqlock
+   整体发布，请求路径无锁读取。key 只存 SHA-256，比较改为常量时间哈希比较。
+   reload 时按签名复用/重建 zone。
+2. **v3 `/admin` 动态接口**：注册/吊销写入同一共享区的写路径；持久化语义（文件与内存一致性）
+   届时再设计。
+
+**约束**：
+
+- 指令形状只增不改：静态 `ai_client_key_file` 语义保持，热加载是额外开关（拟名 `ai_client_key_watch on`）。
+- 默认仍走 reload 路径；不允许匿名访问的原则不变。
+- 需要处理 worker 间一致性、reload 与 zone 签名、吊销延迟（可接受"最多一个轮询周期"）。
 
 ---
 

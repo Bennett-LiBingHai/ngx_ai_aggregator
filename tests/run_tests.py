@@ -541,6 +541,7 @@ events {{
 
 http {{
     access_log {WORKDIR}/client-access.log;
+    log_format client_vars '$ai_client|$ai_model|$ai_status';
 
     ai_key_file        {WORKDIR}/ai_keys.conf;
     ai_client_key_file {WORKDIR}/ai_clients.conf;
@@ -567,6 +568,7 @@ http {{
             ai_aggregator_prefix    /ai/v1/;
             ai_aggregator_upstreams mock other;
             client_max_body_size    1m;
+            access_log              {WORKDIR}/client-ai-access.log client_vars;
         }}
 
         location = /health {{
@@ -1970,6 +1972,39 @@ class ClientAuthTests(FeatureTest):
             {"model": "gpt-4o", "messages": []},
             headers={"Authorization": "Bearer carol-secret"})
         self.assertEqual(status, 401, raw)
+
+    def _log_lines(self):
+        path = Path(WORKDIR) / "client-ai-access.log"
+        try:
+            return path.read_text().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def _wait_new_line(self, before):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            lines = self._log_lines()
+            if len(lines) > before:
+                return lines[-1]
+            time.sleep(0.05)
+        self.fail("client ai access log was not written")
+
+    def test_ai_client_variable(self):
+        before = len(self._log_lines())
+        status, _, raw = self.req(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"Authorization": "Bearer bob-secret"})
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(self._wait_new_line(before), "bob|gpt-4o|200")
+
+        # 鉴权失败时还没有 ctx，变量全部为空
+        before = len(self._log_lines())
+        status, _, raw = self.req(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []})
+        self.assertEqual(status, 401, raw)
+        self.assertEqual(self._wait_new_line(before), "-|-|-")
 
 
 # ---------------------------------------------------------------------- main

@@ -8,6 +8,7 @@
  *   $ai_stream          0/1
  *   $ai_status          最终返回给客户端的状态码
  *   $ai_ttfb            上游首块数据耗时（ms）
+ *   $ai_client          通过鉴权的客户端标识（client_id）
  *
  * 非 AI 请求（或字段还没写）返回 not_found，access_log 里显示 "-"。
  * $ai_usage_* 依赖 usage 解析，留给 usage 里程碑。
@@ -25,6 +26,7 @@ typedef enum {
   NGX_AI_VAR_STREAM, //是否流式请求
   NGX_AI_VAR_STATUS, //最终返回给客户端的状态码
   NGX_AI_VAR_TTFB, //上游首块数据耗时（ms）
+  NGX_AI_VAR_CLIENT, //通过鉴权的客户端标识
 } ngx_ai_var_t;
 
 
@@ -65,6 +67,10 @@ static ngx_http_variable_t  ngx_ai_variables[] = {
 
     { ngx_string("ai_ttfb"), NULL,
       ngx_ai_variable, NGX_AI_VAR_TTFB,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("ai_client"), NULL,
+      ngx_ai_variable, NGX_AI_VAR_CLIENT,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
       ngx_http_null_variable
@@ -152,6 +158,15 @@ ngx_ai_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
         }
 
         return ngx_ai_var_num(r, v, (ngx_uint_t) ctx->ttfb);
+
+    case NGX_AI_VAR_CLIENT:
+        if (ctx->client == NULL) {
+            v->not_found = 1;
+            return NGX_OK;
+        }
+
+        ngx_ai_var_str(v, &ctx->client->client_id);
+        return NGX_OK;
     }
 
     return NGX_ERROR;
