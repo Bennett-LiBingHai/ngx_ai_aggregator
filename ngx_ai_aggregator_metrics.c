@@ -35,6 +35,8 @@ static const char *ngx_ai_hist_labels[NGX_AI_HIST_BUCKETS] = {
 typedef struct {
     ngx_atomic_t  requests[2][NGX_AI_METRIC_CODES]; /* [stream][code],该 provider 产出的响应数 */
     ngx_atomic_t  upstream[NGX_AI_METRIC_CODES];    /* [code],provider实际转发到上游的请求数 */
+    ngx_atomic_t  usage[2];                         /* [input/output],上游 usage token 总数 */
+    ngx_atomic_t  usage_missing[2];                 /* [stream],成功响应但没拿到 usage 的次数 */
     ngx_atomic_t  hist[NGX_AI_HIST_BUCKETS];        /* 非累积桶计数 */
     ngx_atomic_t  hist_count;                       /* 观测总数 */
     ngx_atomic_t  hist_sum_ms;                      /* 耗时总和（ms） */
@@ -191,6 +193,44 @@ ngx_ai_metrics_duration(ngx_ai_provider_t *p, ngx_msec_t ms)
 
     ngx_atomic_fetch_add(&slot->hist_count, 1);
     ngx_atomic_fetch_add(&slot->hist_sum_ms, (ngx_atomic_t) ms);
+}
+
+
+/* 记录一次上游 usage；缺失的 token 字段跳过。 */
+void
+ngx_ai_metrics_usage(ngx_ai_provider_t *p, ngx_ai_usage_t *u)
+{
+    ngx_ai_metric_slot_t  *slot;
+    ngx_int_t              in;   /* 归一化后的 input tokens */
+    ngx_int_t              out;  /* 归一化后的 output tokens */
+
+    slot = ngx_ai_metric_slot(p);
+    if (slot == NULL) {
+        return;
+    }
+
+    if (ngx_ai_usage_input(u, &in) == NGX_OK && in > 0) {
+        ngx_atomic_fetch_add(&slot->usage[0], (ngx_atomic_t) in);
+    }
+
+    if (ngx_ai_usage_output(u, &out) == NGX_OK && out > 0) {
+        ngx_atomic_fetch_add(&slot->usage[1], (ngx_atomic_t) out);
+    }
+}
+
+
+/* 记录一次"成功响应但没有 usage"；供计费侧兜底/告警。 */
+void
+ngx_ai_metrics_usage_missing(ngx_ai_provider_t *p, ngx_uint_t stream)
+{
+    ngx_ai_metric_slot_t  *slot;
+
+    slot = ngx_ai_metric_slot(p);
+    if (slot == NULL) {
+        return;
+    }
+
+    ngx_atomic_fetch_add(&slot->usage_missing[stream ? 1 : 0], 1);
 }
 
 
@@ -392,6 +432,54 @@ ngx_ai_metrics_render(ngx_http_request_t *r)
             ngx_ai_metric_append(out, scratch, cap,
                 "ai_upstream_requests_total{provider=\"%V\",code=\"%ui\","
                 "worker=\"%ui\"} %uL\n", &names[i], code, worker, v);
+        }
+    }
+
+    /* ai_usage_tokens_total{provider,type,worker}：仅 ai_usage_tracking on 且有 usage 时累加 */
+    ngx_ai_metric_push(out,
+        "# HELP ai_usage_tokens_total Upstream-reported usage tokens.\n"
+        "# TYPE ai_usage_tokens_total counter\n");
+
+    for (i = 0; i < n; i++) {
+        static const char  *types[2] = { "input", "output" };
+        ngx_uint_t          t;  /* input/output 下标 */
+
+        slot = &state->slots[i];
+
+        for (t = 0; t < 2; t++) {
+            v = (uint64_t) slot->usage[t];
+
+            if (v == 0) {
+                continue;
+            }
+
+            ngx_ai_metric_append(out, scratch, cap,
+                "ai_usage_tokens_total{provider=\"%V\",type=\"%s\","
+                "worker=\"%ui\"} %uL\n", &names[i], types[t], worker, v);
+        }
+    }
+
+    /* ai_usage_missing_total{provider,stream,worker}：开了 tracking 但成功响应没给 usage */
+    ngx_ai_metric_push(out,
+        "# HELP ai_usage_missing_total Successful responses without upstream "
+        "usage while ai_usage_tracking is on.\n"
+        "# TYPE ai_usage_missing_total counter\n");
+
+    for (i = 0; i < n; i++) {
+        ngx_uint_t  s;  /* stream 下标 */
+
+        slot = &state->slots[i];
+
+        for (s = 0; s < 2; s++) {
+            v = (uint64_t) slot->usage_missing[s];
+
+            if (v == 0) {
+                continue;
+            }
+
+            ngx_ai_metric_append(out, scratch, cap,
+                "ai_usage_missing_total{provider=\"%V\",stream=\"%ui\","
+                "worker=\"%ui\"} %uL\n", &names[i], s, worker, v);
         }
     }
 

@@ -12,6 +12,7 @@ Behaviour knobs (per request headers):
   X-Mock-Mode: chunked          non-SSE JSON, but with Transfer-Encoding: chunked
   X-Mock-Delay: <seconds>       sleep before responding
   X-Mock-Padding: <bytes>       pad the JSON response body with N bytes
+  X-Mock-Usage-Style: <style>   embeddings / responses / none / tail（usage 移到末尾）
   X-Mock-First-Delay: <sec>     sleep before the first SSE chunk
   X-Mock-Chunk-Delay: <sec>     sleep between SSE chunks
 
@@ -202,6 +203,24 @@ class MockHandler(BaseHTTPRequestHandler):
 
         if padding > 0:
             obj["padding"] = "x" * padding
+
+        style = (self.headers.get("X-Mock-Usage-Style") or "").lower()
+
+        if style == "embeddings":
+            obj["usage"] = {"prompt_tokens": 7, "total_tokens": 7}
+
+        elif style == "responses":
+            obj["usage"] = {"input_tokens": 4, "output_tokens": 5,
+                            "total_tokens": 9}
+
+        elif style == "none":
+            obj.pop("usage", None)
+
+        elif style == "tail":
+            # 把 usage 移到响应末尾，验证与位置无关的抓取
+            usage = obj.pop("usage", None)
+            if usage is not None:
+                obj["usage"] = usage
 
         return obj
 

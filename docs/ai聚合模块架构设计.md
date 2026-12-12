@@ -748,7 +748,7 @@ for (retry = 0; retry < 3; retry++) {
 | `$ai_request_id` | `ctx->request_id`（客户端合法值或 `$request_id`） |
 
 - 变量在 `preconfiguration` 注册，用 `ngx_http_get_variable_index` 预取索引；get handler 只读 ctx，不做解析。
-- usage 解析在响应完成时做：非流式在 finalize 前扫描 buffer/temp file；流式在 non-buffered filter 缓存最后一段（只保留尾部，避免整包驻留）。
+- usage 解析：在响应字节流上增量匹配 `"usage": {...}` 并抓取对象（上限 16KB）后立即解析；与响应体总大小、usage 出现位置无关，流式和非流式同一套逻辑。
 - 指标计数在请求开始/结束各一次；`/metrics` 只读计数器，不做聚合计算。
 - 调试日志建议按模块分 category：`ai_config`、`ai_route`、`ai_upstream`、`ai_discovery`、`ai_zone`，默认 ERROR，排障时开 `debug`。
 

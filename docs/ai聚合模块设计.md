@@ -96,7 +96,7 @@
 - 客户端断开 → core upstream cleanup 会 abort 上游；记录 `499` 指标。
 - 上游中途断开 → 已发响应头的情况下不能再改状态码：发一条 `data: {"error":{"message":"upstream stream aborted","type":"upstream_error"}}\n\n` 后关闭连接，并记录指标。
 - **流一旦发出首字节就不允许重试**；v1 本来也不做请求级重试。
-- usage 只在客户端自己带 `stream_options.include_usage` 时出现；模块**不要注入** `stream_options`（会改变客户端可见输出）。记录 usage 需要 `ai_usage_tracking on`（默认 off）。
+- 记录 usage 需要 `ai_usage_tracking on`（默认 off）。开启后，模块会给 `stream:true` 的请求自动补 `stream_options.include_usage=true`（不存在则插入、已存在则合并；客户端显式写 `false` 也会被改成 `true`），因此上游会多发一条 `choices` 为空的 usage 事件——**客户端可见的 SSE 输出会多一条**。
 
 ---
 
@@ -168,7 +168,7 @@
 | `ai_upstream_fail_timeout` | 10s | v1 | 摘除时长；到期后试探恢复 |
 | `ai_upstream_max_response` | 64m | v1 | 上游非流式响应上限。已知 `Content-Length` 超限直接返回 502；chunked/connection-close 没有长度，在传输中累计超限后中止上游连接（响应头可能已下发，客户端看到截断） |
 | `ai_request_max_json` | 8m | v1 | 模块愿意解析的请求体上限；实际还须通过 core 的 `client_max_body_size`（默认 1m），见 §九 |
-| `ai_usage_tracking on\|off` | off | v1 | 是否解析响应 usage（有 CPU 成本） |
+| `ai_usage_tracking on\|off` | off | v1 | 是否解析响应 usage；开启后自动给流式请求注入 `stream_options.include_usage`（有 CPU 成本） |
 | `ai_models_cache_zone <name> [size]` | size=1m | v1.5 | 模型自动发现的共享内存空间，auto 发现必配；省略 size 用默认 1m，显式值不得小于按 provider 数计算的元数据下限 |
 | `ai_models_discovery on\|off` | off | v1.5 | 自动发现总开关（全局默认）：on 时各 provider 周期性拉取上游模型列表写入共享区，供选路使用；provider 内的 `models_discovery` 可单独覆盖。开启必须配 `ai_models_cache_zone`，且 provider 地址必须是裸 http(s)（不能是 `upstream://`） |
 | `ai_models_refresh_interval` | 300s | v1.5 | 两轮成功拉取之间的间隔；0 = 启动后只拉一次、之后不再刷新。provider 内 `models_refresh_interval` 可覆盖 |
@@ -400,9 +400,13 @@ ai_client_key_file /etc/nginx/ai_clients.conf;
 | `$ai_status` | 最终返回给客户端的状态码 |
 | `$ai_ttfb` | 上游首块数据耗时（ms）；流式即首 token 块，非流式等于完整响应耗时 |
 | `$ai_client` | 通过内置鉴权的客户端标识（`ai_client_key_file` 的 `client_id`）；未启用鉴权或未通过时为 `-` |
-| `$ai_usage_input_tokens` / `$ai_usage_output_tokens` | 仅 `ai_usage_tracking on` 且上游返回 usage 时有值 |
+| `$ai_usage_input_tokens` / `$ai_usage_output_tokens` | 仅 `ai_usage_tracking on` 且上游返回 usage 时有值。input 归一化为 `prompt_tokens`（缺省 `input_tokens`），output 归一化为 `completion_tokens`（缺省 `output_tokens`）；例如 embeddings 只有 prompt/total，output 为空（`-`） |
+| `$ai_usage_source` | `upstream`（拿到 usage）/ `missing`（开了 tracking 但成功响应没给 usage）；未开启或非代理请求为 `-` |
+| `$ai_request_bytes` / `$ai_response_bytes` | 请求体字节数 / 上游响应体字节数（chunked/SSE 按解码后计），供拿不到 usage 时按字节兜底计费 |
 
 非 AI 请求上变量为空（日志里显示 `-`）。建议 access_log 至少包含 `$request_id`、`$ai_client`、`$ai_provider`、`$ai_model`、`$ai_stream`、`$ai_status`、`$ai_ttfb`、`$body_bytes_sent`。流式的 `$ai_ttfb` 只能在 non-buffered 路径上测（响应头到达 ≠ 首 token 到达，不要用 `u->state->header_time` 冒充）。
+
+usage 抓取是流式的：在响应字节流里直接定位 `"usage": {...}` 对象（对象缓冲上限 16KB）并在收齐后立即解析，**与响应体总大小和 usage 字段位置无关**；只有上游确实没返回 usage（或 usage 对象异常巨大）时才会标记 `missing`，由字节数兜底。
 
 ### 8.2 指标（`ai_aggregator_metrics on`）
 
@@ -413,7 +417,9 @@ ai_client_key_file /etc/nginx/ai_clients.conf;
   - `ai_upstream_up{provider}`（被动状态：是否在摘除期）
   - `ai_models_discovered{provider}`、`ai_models_stale{provider}`
   - `ai_models_last_success_timestamp_seconds{provider}`
-- 未做：`model` 标签（等 v2 评估基数）、`ai_ttfb_seconds`、usage 相关指标。
+  - `ai_usage_tokens_total{provider,type,worker}`（`type=input|output`，仅 `ai_usage_tracking on` 且上游返回 usage 时累加）
+  - `ai_usage_missing_total{provider,stream,worker}`（开了 tracking 但成功响应没给 usage 的次数，供计费兜底/告警）
+- 未做：`model` 标签（等 v2 评估基数）、`ai_ttfb_seconds`。
 
 多 worker：v1 默认每 worker 独立计数，额外加 `worker="N"` 标签，由 Prometheus 聚合；不要为了合并计数引入热路径共享内存锁。`model` 标签在 `auto_expose` 打开后可能变多，v2 再评估基数控制。
 

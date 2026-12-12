@@ -27,6 +27,11 @@ typedef enum {
   NGX_AI_VAR_STATUS, //最终返回给客户端的状态码
   NGX_AI_VAR_TTFB, //上游首块数据耗时（ms）
   NGX_AI_VAR_CLIENT, //通过鉴权的客户端标识
+  NGX_AI_VAR_USAGE_INPUT, //usage input tokens（prompt/input）
+  NGX_AI_VAR_USAGE_OUTPUT, //usage output tokens（completion/output）
+  NGX_AI_VAR_USAGE_SOURCE, //usage 来源：upstream|missing
+  NGX_AI_VAR_REQUEST_BYTES, //客户端请求体字节数
+  NGX_AI_VAR_RESPONSE_BYTES, //上游响应体字节数
 } ngx_ai_var_t;
 
 
@@ -73,6 +78,26 @@ static ngx_http_variable_t  ngx_ai_variables[] = {
       ngx_ai_variable, NGX_AI_VAR_CLIENT,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
+    { ngx_string("ai_usage_input_tokens"), NULL,
+      ngx_ai_variable, NGX_AI_VAR_USAGE_INPUT,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("ai_usage_output_tokens"), NULL,
+      ngx_ai_variable, NGX_AI_VAR_USAGE_OUTPUT,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("ai_usage_source"), NULL,
+      ngx_ai_variable, NGX_AI_VAR_USAGE_SOURCE,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("ai_request_bytes"), NULL,
+      ngx_ai_variable, NGX_AI_VAR_REQUEST_BYTES,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("ai_response_bytes"), NULL,
+      ngx_ai_variable, NGX_AI_VAR_RESPONSE_BYTES,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
       ngx_http_null_variable
 };
 
@@ -108,6 +133,7 @@ ngx_ai_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
     uintptr_t data)
 {
     ngx_ai_aggregator_ctx_t  *ctx;  /* 请求上下文 */
+    ngx_int_t                 n;    /* usage 归一化数值 */
 
     ctx = ngx_http_get_module_ctx(r, ngx_ai_aggregator_module);
 
@@ -167,6 +193,53 @@ ngx_ai_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
 
         ngx_ai_var_str(v, &ctx->client->client_id);
         return NGX_OK;
+
+    case NGX_AI_VAR_USAGE_INPUT:
+        if (!ctx->usage_set
+            || ngx_ai_usage_input(&ctx->usage, &n) != NGX_OK)
+        {
+            v->not_found = 1;
+            return NGX_OK;
+        }
+
+        return ngx_ai_var_num(r, v, (ngx_uint_t) n);
+
+    case NGX_AI_VAR_USAGE_OUTPUT:
+        if (!ctx->usage_set
+            || ngx_ai_usage_output(&ctx->usage, &n) != NGX_OK)
+        {
+            v->not_found = 1;
+            return NGX_OK;
+        }
+
+        return ngx_ai_var_num(r, v, (ngx_uint_t) n);
+
+    case NGX_AI_VAR_USAGE_SOURCE:
+        if (!ctx->usage_tracking || ctx->provider == NULL) {
+            v->not_found = 1;
+            return NGX_OK;
+        }
+
+        v->valid = 1;
+        v->no_cacheable = 0;
+        v->not_found = 0;
+
+        if (ctx->usage_set) {
+            v->data = (u_char *) "upstream";
+            v->len = sizeof("upstream") - 1;
+
+        } else {
+            v->data = (u_char *) "missing";
+            v->len = sizeof("missing") - 1;
+        }
+
+        return NGX_OK;
+
+    case NGX_AI_VAR_REQUEST_BYTES:
+        return ngx_ai_var_num(r, v, (ngx_uint_t) ctx->request_bytes);
+
+    case NGX_AI_VAR_RESPONSE_BYTES:
+        return ngx_ai_var_num(r, v, (ngx_uint_t) ctx->response_bytes);
     }
 
     return NGX_ERROR;

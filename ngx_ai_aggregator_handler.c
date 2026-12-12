@@ -13,6 +13,26 @@
 #include "ngx_ai_aggregator.h"
 
 
+/* stream_options 定位结果：用于给流式请求注入 include_usage。 */
+typedef struct {
+  size_t     obj_open;        /* 顶层对象 '{' 偏移 */
+  size_t     obj_end;         /* 顶层对象 '}' 之后偏移 */
+  size_t     so_start;        /* stream_options 值原始区间 */
+  size_t     so_end;
+  size_t     iu_start;        /* include_usage 值原始区间 */
+  size_t     iu_end;
+  ngx_uint_t obj_seen;
+  ngx_uint_t obj_has_members; /* 顶层对象是否已有成员 */
+  ngx_uint_t so_seen;
+  ngx_uint_t so_type;
+  ngx_uint_t so_open;         /* stream_options 容器尚未闭合 */
+  ngx_uint_t so_has_members;  /* stream_options 对象是否已有成员 */
+  ngx_uint_t in_so;           /* 正在 stream_options 对象内 */
+  ngx_uint_t iu_seen;
+  ngx_uint_t iu_type;         /* include_usage 值类型 */
+} ngx_ai_stream_opts_t;
+
+
 /* 发送固定内容响应；返回 send_header/output_filter 的结果。 */
 static ngx_int_t ngx_ai_send(ngx_http_request_t *r, ngx_uint_t status,
     ngx_str_t *content_type, const char *body, size_t len);
@@ -101,9 +121,17 @@ static ngx_int_t ngx_ai_static_alias_has(ngx_ai_route_t *routes, ngx_uint_t n,
 static ngx_int_t ngx_ai_name_seen(ngx_str_t *names, ngx_uint_t n,
     ngx_str_t *name);
 
-/* 把 body 里的 model 原始区间替换成 real。 */
-static ngx_int_t ngx_ai_rewrite_model(ngx_http_request_t *r, ngx_str_t *body,
-    ngx_ai_json_req_t *req, ngx_str_t *real);
+/* 把 body 里的 model 原始区间替换成 real，并按需注入 stream_options。 */
+static ngx_int_t ngx_ai_rewrite_body(ngx_http_request_t *r, ngx_str_t *body,
+    ngx_ai_json_req_t *req, ngx_str_t *real, ngx_uint_t replace_model,
+    ngx_ai_stream_opts_t *opts, ngx_uint_t inject_usage);
+
+/* 定位请求体里的 stream_options / include_usage 区间。 */
+static ngx_int_t ngx_ai_stream_opts_handler(void *ctx,
+    ngx_ai_json_value_t *v);
+
+/* 判断 JSON key 是否等于字面量。 */
+static ngx_int_t ngx_ai_json_key_is(ngx_str_t *key, const char *s);
 
 /* 校验 Authorization: Bearer key；成功返回客户端记录，否则 NULL。 */
 static ngx_ai_client_t *ngx_ai_client_auth(ngx_http_request_t *r,
@@ -398,6 +426,7 @@ ngx_ai_start_api(ngx_http_request_t *r, ngx_ai_aggregator_loc_conf_t *alcf)
     ctx->head = (r->method == NGX_HTTP_HEAD);
     ctx->client = client;
     ctx->max_response = amcf->max_response;
+    ctx->usage_tracking = amcf->usage_tracking;
 
     /* audio/speech 的响应是二进制流，按流式处理 */
     if (suffix.len == sizeof("audio/speech") - 1
@@ -438,6 +467,9 @@ ngx_ai_body_ready(ngx_http_request_t *r)
     ngx_uint_t                      found;    /* alias 是否存在（用于 404/503） */
     ngx_uint_t                      permitted;/* 是否有客户端可用候选 */
     ngx_msec_t                      retry_after; /* 最短剩余摘除时长，用于 503 */
+    ngx_ai_stream_opts_t            opts;     /* stream_options 定位结果 */
+    ngx_uint_t                      replace_model; /* 是否需要改写 model */
+    ngx_uint_t                      inject_usage;  /* 是否注入 include_usage */
 
     ctx = ngx_http_get_module_ctx(r, ngx_ai_aggregator_module);
     alcf = ngx_http_get_module_loc_conf(r, ngx_ai_aggregator_module);
@@ -464,6 +496,8 @@ ngx_ai_body_ready(ngx_http_request_t *r)
                       sizeof(ngx_ai_internal_body) - 1);
         return;
     }
+
+    ctx->request_bytes = body.len;  /* $ai_request_bytes */
 
     //提取请求信息
     if (ngx_ai_json_parse_request(body.data, body.len, &jreq) != NGX_OK) {
@@ -514,12 +548,31 @@ ngx_ai_body_ready(ngx_http_request_t *r)
     ctx->provider = provider;
     ctx->real = real;  /* $ai_upstream_model：实际发给上游的名字 */
 
-    //替换model
-    /* alias != real 时只替换 model 字符串值的字节区间 */
-    if (real.len != jreq.model.len
-        || ngx_strncmp(real.data, jreq.model.data, jreq.model.len) != 0)
-    {
-        if (ngx_ai_rewrite_model(r, &body, &jreq, &real) != NGX_OK) {
+    replace_model = (real.len != jreq.model.len
+                     || ngx_strncmp(real.data, jreq.model.data,
+                                    jreq.model.len) != 0);
+
+    inject_usage = 0;
+    ngx_memzero(&opts, sizeof(opts));
+
+    /*
+     * ai_usage_tracking on 且客户端要流式时，给请求补
+     * stream_options.include_usage=true，保证上游回传 usage。
+     * 上游会多发一条 choices 为空的 usage 事件，客户端可见输出会多一条。
+     */
+    if (ctx->usage_tracking && jreq.stream) {
+        if (ngx_ai_json_scan(body.data, body.len,
+                             ngx_ai_stream_opts_handler, &opts) == NGX_OK
+            && opts.obj_seen)
+        {
+            inject_usage = 1;
+        }
+    }
+
+    if (replace_model || inject_usage) {
+        if (ngx_ai_rewrite_body(r, &body, &jreq, &real, replace_model,
+                                &opts, inject_usage) != NGX_OK)
+        {
             ngx_ai_finish(r, NGX_HTTP_INTERNAL_SERVER_ERROR,
                           ngx_ai_internal_body,
                           sizeof(ngx_ai_internal_body) - 1);
@@ -1283,32 +1336,219 @@ ngx_ai_alias_seen(ngx_ai_route_t *routes, ngx_uint_t i,
 
 
 /*
- * 把 body 中 model 值 [model_start, model_end) 替换成 real。
- * 只改这一段，其他字节原样保留；替换后重建 request_body->bufs。
+ * 判断 JSON key 是否等于字面量。
  */
 static ngx_int_t
-ngx_ai_rewrite_model(ngx_http_request_t *r, ngx_str_t *body,
-    ngx_ai_json_req_t *req, ngx_str_t *real)
+ngx_ai_json_key_is(ngx_str_t *key, const char *s)
 {
-    size_t        prefix_len;  /* model 之前的字节数 */
-    size_t        suffix_len;  /* model 之后的字节数 */
-    size_t        new_len;     /* 新 body 长度 */
-    ngx_buf_t    *b;           /* 新 body buf */
-    ngx_chain_t  *cl;          /* 新 body chain */
+    size_t  len;  /* 字面量长度 */
 
-    prefix_len = req->model_start;
-    suffix_len = body->len - req->model_end;
+    len = ngx_strlen(s);
 
-    new_len = prefix_len + real->len + suffix_len;
+    return key->len == len && ngx_strncmp(key->data, s, len) == 0;
+}
+
+
+/*
+ * 扫描回调：定位顶层对象区间和 stream_options.include_usage。
+ */
+static ngx_int_t
+ngx_ai_stream_opts_handler(void *ctx, ngx_ai_json_value_t *v)
+{
+    ngx_ai_stream_opts_t  *o;  /* 定位结果 */
+
+    o = ctx;
+
+    if (v->type == NGX_AI_JSON_OBJECT && v->depth == 0) {
+        o->obj_seen = 1;
+        o->obj_open = v->raw_start;
+        return NGX_OK;
+    }
+
+    if (v->type == NGX_AI_JSON_OBJECT_END && v->depth == 0) {
+        o->obj_end = v->raw_end;
+        return NGX_OK;
+    }
+
+    if (v->depth == 1 && v->key.len != 0) {
+        o->obj_has_members = 1;
+
+        if (ngx_ai_json_key_is(&v->key, "stream_options")) {
+            o->so_seen = 1;
+            o->so_type = v->type;
+            o->so_start = v->raw_start;
+
+            if (v->type == NGX_AI_JSON_OBJECT) {
+                o->so_open = 1;
+                o->in_so = 1;
+
+            } else if (v->type == NGX_AI_JSON_ARRAY) {
+                o->so_open = 1;
+
+            } else {
+                o->so_end = v->raw_end;
+            }
+        }
+
+        return NGX_OK;
+    }
+
+    if (o->in_so && v->depth == 2 && v->key.len != 0) {
+        o->so_has_members = 1;
+
+        if (ngx_ai_json_key_is(&v->key, "include_usage")) {
+            o->iu_seen = 1;
+            o->iu_type = v->type;
+            o->iu_start = v->raw_start;
+            o->iu_end = v->raw_end;
+        }
+
+        return NGX_OK;
+    }
+
+    if ((v->type == NGX_AI_JSON_OBJECT_END
+         || v->type == NGX_AI_JSON_ARRAY_END)
+        && v->depth == 1 && o->so_open)
+    {
+        o->so_end = v->raw_end;
+        o->so_open = 0;
+        o->in_so = 0;
+    }
+
+    return NGX_OK;
+}
+
+
+/* 请求体的一条编辑：把 [pos, pos+old_len) 换成 data。 */
+typedef struct {
+    size_t        pos;
+    size_t        old_len;
+    const u_char *data;
+    size_t        len;
+} ngx_ai_body_edit_t;
+
+
+/*
+ * 重建上游请求体：
+ *   - replace_model 时把 model 值替换成 real；
+ *   - inject_usage 时确保顶层有 stream_options.include_usage = true
+ *     （不存在则插入，已存在则合并/覆盖，已为 true 则不动）。
+ * 没有编辑时保持 request_body->bufs 原样。
+ */
+static ngx_int_t
+ngx_ai_rewrite_body(ngx_http_request_t *r, ngx_str_t *body,
+    ngx_ai_json_req_t *req, ngx_str_t *real, ngx_uint_t replace_model,
+    ngx_ai_stream_opts_t *opts, ngx_uint_t inject_usage)
+{
+    static const char  so_full[] =
+        "\"stream_options\":{\"include_usage\":true}";
+    static const char  so_full_comma[] =
+        ",\"stream_options\":{\"include_usage\":true}";
+    static const char  so_field[] = "\"include_usage\":true";
+    static const char  so_field_comma[] = "\"include_usage\":true,";
+    static const char  so_whole[] = "{\"include_usage\":true}";
+    static const char  true_lit[] = "true";
+
+    ngx_ai_body_edit_t  edits[2]; /* 最多：model + stream_options */
+    ngx_ai_body_edit_t  tmp;      /* 交换用 */
+    ngx_uint_t          n;        /* 编辑条数 */
+    ngx_uint_t          i;        /* 循环下标 */
+    size_t              new_len;  /* 新 body 长度 */
+    size_t              off;      /* 已拷贝到的原偏移 */
+    size_t              chunk;    /* 本次拷贝长度 */
+    ngx_buf_t          *b;        /* 新 body buffer */
+    ngx_chain_t        *cl;       /* 新 body chain */
+
+    n = 0;
+
+    if (replace_model) {
+        edits[n].pos = req->model_start;
+        edits[n].old_len = req->model_end - req->model_start;
+        edits[n].data = real->data;
+        edits[n].len = real->len;
+        n++;
+    }
+
+    if (inject_usage && opts != NULL && opts->obj_seen) {
+        if (!opts->so_seen) {
+            /* 没有 stream_options：插到顶层对象 '}' 前 */
+            edits[n].pos = opts->obj_end - 1;
+            edits[n].old_len = 0;
+            edits[n].data = (u_char *) (opts->obj_has_members
+                                        ? so_full_comma : so_full);
+            edits[n].len = (opts->obj_has_members
+                            ? sizeof(so_full_comma) : sizeof(so_full)) - 1;
+            n++;
+
+        } else if (opts->so_type == NGX_AI_JSON_OBJECT) {
+            if (opts->iu_seen && opts->iu_type == NGX_AI_JSON_TRUE) {
+                /* 已经显式打开，不用改 */
+
+            } else if (opts->iu_seen) {
+                /* 已存在但为 false/其他值：覆盖成 true */
+                edits[n].pos = opts->iu_start;
+                edits[n].old_len = opts->iu_end - opts->iu_start;
+                edits[n].data = (u_char *) true_lit;
+                edits[n].len = sizeof(true_lit) - 1;
+                n++;
+
+            } else {
+                /* 合并：插到 stream_options 对象的 '{' 后 */
+                edits[n].pos = opts->so_start + 1;
+                edits[n].old_len = 0;
+                edits[n].data = (u_char *) (opts->so_has_members
+                                            ? so_field_comma : so_field);
+                edits[n].len = (opts->so_has_members
+                                ? sizeof(so_field_comma)
+                                : sizeof(so_field)) - 1;
+                n++;
+            }
+
+        } else {
+            /* stream_options 不是对象：整体替换成规范对象 */
+            edits[n].pos = opts->so_start;
+            edits[n].old_len = opts->so_end - opts->so_start;
+            edits[n].data = (u_char *) so_whole;
+            edits[n].len = sizeof(so_whole) - 1;
+            n++;
+        }
+    }
+
+    if (n == 0) {
+        return NGX_OK;
+    }
+
+    /* 两条编辑按位置排序（互不重叠） */
+    if (n == 2 && edits[1].pos < edits[0].pos) {
+        tmp = edits[0];
+        edits[0] = edits[1];
+        edits[1] = tmp;
+    }
+
+    new_len = body->len;
+
+    for (i = 0; i < n; i++) {
+        new_len -= edits[i].old_len;
+        new_len += edits[i].len;
+    }
 
     b = ngx_create_temp_buf(r->pool, new_len);
     if (b == NULL) {
         return NGX_ERROR;
     }
 
-    b->last = ngx_cpymem(b->last, body->data, prefix_len);
-    b->last = ngx_cpymem(b->last, real->data, real->len);
-    b->last = ngx_cpymem(b->last, body->data + req->model_end, suffix_len);
+    off = 0;
+
+    for (i = 0; i < n; i++) {
+        chunk = edits[i].pos - off;
+        b->last = ngx_cpymem(b->last, body->data + off, chunk);
+
+        b->last = ngx_cpymem(b->last, edits[i].data, edits[i].len);
+
+        off = edits[i].pos + edits[i].old_len;
+    }
+
+    b->last = ngx_cpymem(b->last, body->data + off, body->len - off);
 
     b->last_buf = 1;
     b->last_in_chain = 1;

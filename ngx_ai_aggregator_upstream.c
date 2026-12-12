@@ -56,6 +56,10 @@ static ngx_int_t ngx_ai_header_skip(ngx_table_elt_t *h);
 /* 计算缓冲后的请求体长度（内存 buf + temp file buf）。 */
 static off_t ngx_ai_body_length(ngx_http_request_t *r);
 
+/* 在响应字节流上增量抓取 usage 对象并解析。 */
+static void ngx_ai_usage_append(ngx_pool_t *pool,
+    ngx_ai_aggregator_ctx_t *ctx, u_char *data, size_t len);
+
 
 /* 不转发给上游的客户端头；以 ngx_null_string 结尾。 */
 static ngx_str_t  ngx_ai_skip_headers[] = {
@@ -891,8 +895,9 @@ ngx_ai_upstream_copy_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
     /* ai_upstream_max_response：非流式响应累计上限，超过中止 */
     len = buf->last - buf->pos;
 
-    ctx = ngx_http_get_module_ctx((ngx_http_request_t *) p->input_ctx,
-                                  ngx_ai_aggregator_module);
+    r = p->input_ctx;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_ai_aggregator_module);
 
     if (ctx != NULL && ctx->max_response > 0
         && ctx->upstream_bytes + len > ctx->max_response)
@@ -906,6 +911,8 @@ ngx_ai_upstream_copy_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
 
     if (ctx != NULL) {
         ctx->upstream_bytes += len;
+        ctx->response_bytes += len;
+        ngx_ai_usage_append(r->pool, ctx, buf->pos, len);
     }
 
     cl = ngx_chain_get_free_buf(p->pool, &p->free);
@@ -1025,6 +1032,8 @@ ngx_ai_upstream_chunked_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
             }
 
             ctx->upstream_bytes += take;
+            ctx->response_bytes += take;
+            ngx_ai_usage_append(r->pool, ctx, buf->pos, take);
 
             cl = ngx_chain_get_free_buf(p->pool, &p->free);
             if (cl == NULL) {
@@ -1111,6 +1120,139 @@ ngx_ai_upstream_chunked_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
 
 
 /*
+ * 把一段响应数据喂给 usage 抓取器。
+ *
+ * 在字节流上增量匹配 `"usage" : {...}`：与响应体总大小、usage 出现位置
+ * 无关，只缓存 usage 对象本身（上限 NGX_AI_USAGE_OBJ_MAX）。抓到完整的
+ * 对象后立即解析并设置 ctx->usage / ctx->usage_set。
+ *
+ * 非流式响应和 SSE 都适用：匹配器是纯字节级的，跳过了 JSON 框架和
+ * SSE 的 `data:` 前缀。
+ */
+static void
+ngx_ai_usage_append(ngx_pool_t *pool, ngx_ai_aggregator_ctx_t *ctx,
+    u_char *data, size_t len)
+{
+    static const u_char  key[] = "\"usage\"";
+
+    size_t  i;  /* 字节下标 */
+    u_char  c;  /* 当前字节 */
+
+    if (!ctx->usage_tracking || ctx->usage_state == NGX_AI_USAGE_DONE) {
+        return;
+    }
+
+    for (i = 0; i < len; i++) {
+        c = data[i];
+
+        switch (ctx->usage_state) {
+
+        case NGX_AI_USAGE_WAIT:
+            if (c == key[ctx->usage_match]) {
+                ctx->usage_match++;
+
+                if (ctx->usage_match == sizeof(key) - 1) {
+                    ctx->usage_state = NGX_AI_USAGE_COLON;
+                    ctx->usage_match = 0;
+                }
+
+            } else {
+                ctx->usage_match = (c == '"') ? 1 : 0;
+            }
+
+            break;
+
+        case NGX_AI_USAGE_COLON:
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                break;
+            }
+
+            if (c == ':') {
+                ctx->usage_state = NGX_AI_USAGE_OBJECT;
+                break;
+            }
+
+            ctx->usage_state = NGX_AI_USAGE_WAIT;
+            ctx->usage_match = (c == '"') ? 1 : 0;
+            break;
+
+        case NGX_AI_USAGE_OBJECT:
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                break;
+            }
+
+            if (c != '{') {
+                ctx->usage_state = NGX_AI_USAGE_WAIT;
+                ctx->usage_match = (c == '"') ? 1 : 0;
+                break;
+            }
+
+            ctx->usage_obj = ngx_pnalloc(pool, NGX_AI_USAGE_OBJ_MAX);
+            if (ctx->usage_obj == NULL) {
+                ctx->usage_state = NGX_AI_USAGE_DONE;
+                break;
+            }
+
+            ctx->usage_obj[0] = '{';
+            ctx->usage_obj_len = 1;
+            ctx->usage_depth = 1;
+            ctx->usage_in_str = 0;
+            ctx->usage_escape = 0;
+            ctx->usage_state = NGX_AI_USAGE_CAPTURE;
+            break;
+
+        default:
+            /* NGX_AI_USAGE_CAPTURE：字符串/转义感知地抓取整个对象 */
+            if (ctx->usage_obj_len >= NGX_AI_USAGE_OBJ_MAX) {
+                ctx->usage_state = NGX_AI_USAGE_DONE;
+                break;
+            }
+
+            ctx->usage_obj[ctx->usage_obj_len++] = c;
+
+            if (ctx->usage_in_str) {
+                if (ctx->usage_escape) {
+                    ctx->usage_escape = 0;
+
+                } else if (c == '\\') {
+                    ctx->usage_escape = 1;
+
+                } else if (c == '"') {
+                    ctx->usage_in_str = 0;
+                }
+
+                break;
+            }
+
+            if (c == '"') {
+                ctx->usage_in_str = 1;
+
+            } else if (c == '{') {
+                ctx->usage_depth++;
+
+            } else if (c == '}') {
+                ctx->usage_depth--;
+
+                if (ctx->usage_depth == 0) {
+                    ctx->usage_state = NGX_AI_USAGE_DONE;
+
+                    if (ngx_ai_json_parse_usage_object(ctx->usage_obj,
+                                                       ctx->usage_obj_len,
+                                                       &ctx->usage)
+                        == NGX_OK)
+                    {
+                        ctx->usage_set = 1;
+                    }
+                }
+            }
+
+            break;
+        }
+    }
+}
+
+
+/*
  * 非缓冲路径的 Content-Length / connection-close 过滤器。
  *
  * core 已经在 u->buffer 里读入 bytes，这里把这段数据挂到 u->out_bufs，
@@ -1163,6 +1305,11 @@ ngx_ai_upstream_non_buffered_copy_filter(void *data, ssize_t bytes)
     b->last += bytes;
     cl->buf->last = b->last;
     cl->buf->tag = u->output.tag;
+
+    if (ctx != NULL) {
+        ctx->response_bytes += bytes;
+        ngx_ai_usage_append(r->pool, ctx, cl->buf->pos, bytes);
+    }
 
     if (u->length == -1) {
         return NGX_OK;
@@ -1225,6 +1372,8 @@ ngx_ai_upstream_non_buffered_chunked_filter(void *data, ssize_t bytes)
     b->pos = b->last;
     b->last += bytes;
 
+    ngx_ai_usage_append(r->pool, ctx, b->pos, bytes);
+
     /* 找到 out_bufs 的尾部 */
     for (cl = u->out_bufs, ll = &u->out_bufs; cl; cl = cl->next) {
         ll = &cl->next;
@@ -1260,6 +1409,8 @@ ngx_ai_upstream_non_buffered_chunked_filter(void *data, ssize_t bytes)
                 b->pos = b->last;
                 out->last = b->last;
             }
+
+            ctx->response_bytes += out->last - out->pos;
 
             continue;
         }
@@ -1350,6 +1501,22 @@ ngx_ai_upstream_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
     {
         ctx->ttfb = u->state->response_time;
         ctx->ttfb_set = 1;
+    }
+
+    /*
+     * usage 记账放在所有 early return 之前：客户端中途断开（499）也要
+     * 记下已取得的 usage；成功响应但没拿到 usage 时记 missing，
+     * 供计费侧按字节兜底/告警。
+     */
+    if (ctx->usage_tracking) {
+        if (ctx->usage_set) {
+            ngx_ai_metrics_usage(ctx->provider, &ctx->usage);
+
+        } else if (status >= NGX_HTTP_OK
+                   && status < NGX_HTTP_SPECIAL_RESPONSE)
+        {
+            ngx_ai_metrics_usage_missing(ctx->provider, ctx->streaming);
+        }
     }
 
     /* 客户端主动断开不归咎上游；仍按 499 记一次指标 */

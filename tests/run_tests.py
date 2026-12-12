@@ -332,7 +332,10 @@ events {{
 http {{
     access_log {WORKDIR}/access.log;
     log_format ai_vars '$ai_provider|$ai_model|$ai_upstream_model'
-                       '|$ai_stream|$ai_status|$ai_ttfb';
+                       '|$ai_stream|$ai_status|$ai_ttfb'
+                       '|$ai_usage_input_tokens|$ai_usage_output_tokens'
+                       '|$ai_usage_source|$ai_request_bytes'
+                       '|$ai_response_bytes';
 
     client_body_temp_path {WORKDIR}/client_body_temp;
     proxy_temp_path       {WORKDIR}/proxy_temp;
@@ -342,7 +345,8 @@ http {{
 
     ai_key_file             {WORKDIR}/ai_keys.conf;
     ai_request_max_json     8m;
-    ai_upstream_max_response 4k;
+    ai_usage_tracking       on;
+    ai_upstream_max_response 64k;
     ai_upstream_max_fails   2;
     ai_upstream_fail_timeout 10s;
 
@@ -1229,7 +1233,7 @@ class MaxResponseTests(FeatureTest):
         status, _, raw = http_request(
             "POST", "/ai/v1/chat/completions",
             {"model": "gpt-4o", "messages": []},
-            headers={"X-Mock-Padding": "16384"})
+            headers={"X-Mock-Padding": "100000"})
         self.assertEqual(status, 502, raw)
 
     def test_chunked_over_limit_aborts(self):
@@ -1239,7 +1243,7 @@ class MaxResponseTests(FeatureTest):
                 "POST", "/ai/v1/chat/completions",
                 {"model": "gpt-4o", "messages": []},
                 headers={"X-Mock-Mode": "chunked",
-                         "X-Mock-Padding": "16384"})
+                         "X-Mock-Padding": "100000"})
 
 
 class UpstreamTests(FeatureTest):
@@ -1589,6 +1593,34 @@ class MetricsTests(FeatureTest):
             'ai_request_duration_seconds_count{provider="mock"', text)
         self.assertIn('ai_upstream_up{provider="mock"} 1', text)
 
+    def test_usage_metrics(self):
+        # /vars/ 只引用 mock，避免加权随机落到 mock_b
+        status, _, raw = http_request(
+            "POST", "/vars/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+        )
+        self.assertEqual(status, 200, raw)
+
+        text = self._scrape()
+
+        self.assertIn(
+            'ai_usage_tokens_total{provider="mock",type="input"', text)
+        self.assertIn(
+            'ai_usage_tokens_total{provider="mock",type="output"', text)
+
+    def test_usage_missing_metric(self):
+        status, _, raw = http_request(
+            "POST", "/vars/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"X-Mock-Usage-Style": "none"},
+        )
+        self.assertEqual(status, 200, raw)
+
+        text = self._scrape()
+
+        self.assertIn(
+            'ai_usage_missing_total{provider="mock",stream="0"', text)
+
     def test_models_gauges(self):
         deadline = time.monotonic() + 10
         raw = b""
@@ -1865,25 +1897,32 @@ class VariablesTests(FeatureTest):
         return status, resp_headers, raw, line
 
     def test_non_stream_variables(self):
+        payload = {"model": "gpt-4o-alias", "messages": []}
         status, _, raw, line = self._request(
-            "POST", "/vars/v1/chat/completions",
-            {"model": "gpt-4o-alias", "messages": []})
+            "POST", "/vars/v1/chat/completions", payload)
         self.assertEqual(status, 200, raw)
 
-        provider, model, upstream_model, stream, code, ttfb = line.split("|")
-        self.assertEqual(provider, "mock")
-        self.assertEqual(model, "gpt-4o-alias")
-        self.assertEqual(upstream_model, "gpt-4o")
-        self.assertEqual(stream, "0")
-        self.assertEqual(code, "200")
-        self.assertGreaterEqual(int(ttfb), 0)
+        f = line.split("|")
+        self.assertEqual(len(f), 11, line)
+        self.assertEqual(f[0], "mock")
+        self.assertEqual(f[1], "gpt-4o-alias")
+        self.assertEqual(f[2], "gpt-4o")
+        self.assertEqual(f[3], "0")
+        self.assertEqual(f[4], "200")
+        self.assertGreaterEqual(int(f[5]), 0)
+        self.assertEqual(f[6], "1")
+        self.assertEqual(f[7], "2")
+        self.assertEqual(f[8], "upstream")
+        self.assertEqual(int(f[9]), len(json.dumps(payload).encode()))
+        self.assertGreater(int(f[10]), 0)
 
-    def test_stream_variables(self):
+    def test_stream_injects_include_usage(self):
         before = len(self._log_lines())
 
+        payload = {"model": "gpt-4o", "stream": True, "messages": []}
+
         conn, resp = open_stream(
-            "/vars/v1/chat/completions",
-            {"model": "gpt-4o", "stream": True, "messages": []},
+            "/vars/v1/chat/completions", payload,
             headers={"X-Mock-Chunk-Delay": "0.05"})
 
         try:
@@ -1893,13 +1932,110 @@ class VariablesTests(FeatureTest):
             conn.close()
 
         line = self._wait_new_line(before)
-        provider, model, upstream_model, stream, code, ttfb = line.split("|")
-        self.assertEqual(provider, "mock")
-        self.assertEqual(model, "gpt-4o")
-        self.assertEqual(upstream_model, "gpt-4o")
-        self.assertEqual(stream, "1")
-        self.assertEqual(code, "200")
-        self.assertGreaterEqual(int(ttfb), 0)
+        f = line.split("|")
+        self.assertEqual(f[3], "1")
+        self.assertEqual(f[4], "200")
+        # 客户端没写 stream_options，模块应自动补 include_usage
+        self.assertEqual(f[6], "1")
+        self.assertEqual(f[7], "2")
+        self.assertEqual(f[8], "upstream")
+
+        forwarded = json.loads(mock_requests()[-1]["body"])
+        self.assertIs(forwarded["stream_options"]["include_usage"], True)
+
+    def test_stream_merges_stream_options(self):
+        before = len(self._log_lines())
+
+        payload = {
+            "model": "gpt-4o", "stream": True, "messages": [],
+            "stream_options": {"foo": 1},
+        }
+
+        conn, resp = open_stream("/vars/v1/chat/completions", payload)
+        try:
+            while resp.readline():
+                pass
+        finally:
+            conn.close()
+
+        self._wait_new_line(before)
+
+        forwarded = json.loads(mock_requests()[-1]["body"])
+        self.assertEqual(forwarded["stream_options"]["foo"], 1)
+        self.assertIs(forwarded["stream_options"]["include_usage"], True)
+
+    def test_stream_forces_include_usage(self):
+        before = len(self._log_lines())
+
+        payload = {
+            "model": "gpt-4o", "stream": True, "messages": [],
+            "stream_options": {"include_usage": False},
+        }
+
+        conn, resp = open_stream("/vars/v1/chat/completions", payload)
+        try:
+            while resp.readline():
+                pass
+        finally:
+            conn.close()
+
+        line = self._wait_new_line(before)
+        self.assertEqual(line.split("|")[6], "1")
+
+        forwarded = json.loads(mock_requests()[-1]["body"])
+        self.assertIs(forwarded["stream_options"]["include_usage"], True)
+
+    def test_usage_shapes(self):
+        # embeddings 只有 prompt/total；响应侧没有 output
+        status, _, raw, line = self._request(
+            "POST", "/vars/v1/embeddings",
+            {"model": "gpt-4o", "input": "hi"},
+            headers={"X-Mock-Usage-Style": "embeddings"})
+        self.assertEqual(status, 200, raw)
+        f = line.split("|")
+        self.assertEqual(f[6], "7")
+        self.assertEqual(f[7], "-")
+        self.assertEqual(f[8], "upstream")
+
+        # responses 风格只有 input/output
+        status, _, raw, line = self._request(
+            "POST", "/vars/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"X-Mock-Usage-Style": "responses"})
+        self.assertEqual(status, 200, raw)
+        f = line.split("|")
+        self.assertEqual(f[6], "4")
+        self.assertEqual(f[7], "5")
+
+    def test_missing_usage_fallback(self):
+        payload = {"model": "gpt-4o", "messages": []}
+        status, _, raw, line = self._request(
+            "POST", "/vars/v1/chat/completions", payload,
+            headers={"X-Mock-Usage-Style": "none"})
+        self.assertEqual(status, 200, raw)
+
+        f = line.split("|")
+        self.assertEqual(f[6], "-")
+        self.assertEqual(f[7], "-")
+        self.assertEqual(f[8], "missing")
+        # 字节兜底值仍然可用
+        self.assertEqual(int(f[9]), len(json.dumps(payload).encode()))
+        self.assertGreater(int(f[10]), 0)
+
+    def test_long_body_usage_any_position(self):
+        # 48KB 响应体，usage 在末尾；抓取器与总长度/位置无关
+        headers = {"X-Mock-Padding": "48000",
+                   "X-Mock-Usage-Style": "tail"}
+        status, _, raw, line = self._request(
+            "POST", "/vars/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []}, headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertGreater(len(raw), 48000, "response too small for the test")
+
+        f = line.split("|")
+        self.assertEqual(f[6], "1")
+        self.assertEqual(f[7], "2")
+        self.assertEqual(f[8], "upstream")
 
     def test_unknown_model_variables(self):
         status, _, raw, line = self._request(
@@ -1907,18 +2043,23 @@ class VariablesTests(FeatureTest):
             {"model": "definitely-not-a-model", "messages": []})
         self.assertEqual(status, 404, raw)
 
-        provider, model, upstream_model, stream, code, ttfb = line.split("|")
-        self.assertEqual(provider, "-")
-        self.assertEqual(model, "definitely-not-a-model")
-        self.assertEqual(upstream_model, "-")
-        self.assertEqual(stream, "0")
-        self.assertEqual(code, "404")
-        self.assertEqual(ttfb, "-")
+        f = line.split("|")
+        self.assertEqual(f[0], "-")
+        self.assertEqual(f[1], "definitely-not-a-model")
+        self.assertEqual(f[2], "-")
+        self.assertEqual(f[3], "0")
+        self.assertEqual(f[4], "404")
+        self.assertEqual(f[5], "-")
+        self.assertEqual(f[6], "-")
+        self.assertEqual(f[7], "-")
+        self.assertEqual(f[8], "-")
+        self.assertGreater(int(f[9]), 0)
+        self.assertEqual(f[10], "0")
 
     def test_no_ctx_variables_are_empty(self):
         status, _, raw, line = self._request("GET", "/vars/v1/models")
         self.assertEqual(status, 200, raw)
-        self.assertEqual(line, "-|-|-|-|-|-")
+        self.assertEqual(line, "-|-|-|-|-|-|-|-|-|-|-")
 
 
 class ClientAuthTests(FeatureTest):

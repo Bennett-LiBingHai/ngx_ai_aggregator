@@ -9,7 +9,7 @@
  *   - content handler：/health、/healthz、/metrics、/admin 只读端点
  *   - $ai_* 变量：provider/model/stream/status/ttfb
  *
- * TODO：usage 解析 / usage 指标、/v1/realtime、/admin 动态上游（v3）。
+ * TODO：/v1/realtime、/admin 动态上游（v3）。
  */
 
 

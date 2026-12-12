@@ -238,6 +238,72 @@ typedef struct {
 #define NGX_AI_OUTCOME_UPSTREAM 0
 #define NGX_AI_OUTCOME_LOCAL    1
 
+/*
+ * usage 抓取：在响应字节流上增量匹配 `"usage" : { ... }`，与响应体大小和
+ * 位置无关；只缓存 usage 对象本身（上限 16KB，正常 usage 只有几百字节）。
+ */
+#define NGX_AI_USAGE_OBJ_MAX  (16 * 1024)
+
+/* 抓取状态机。 */
+#define NGX_AI_USAGE_WAIT     0 /* 匹配 "usage" 字面量 */
+#define NGX_AI_USAGE_COLON    1 /* key 之后等 ':' */
+#define NGX_AI_USAGE_OBJECT   2 /* 冒号之后等 '{' */
+#define NGX_AI_USAGE_CAPTURE  3 /* 抓取整个对象 */
+#define NGX_AI_USAGE_DONE     4 /* 已拿到或放弃 */
+
+/*
+ * 响应 usage 的原始字段。不同端点形状不同：
+ *   chat/completions/embeddings：prompt_tokens/completion_tokens/total_tokens
+ *   responses/images 等：input_tokens/output_tokens/total_tokens
+ * 未出现的字段对应 has_* = 0（例如 embeddings 没有 completion_tokens）。
+ */
+typedef struct {
+  ngx_int_t prompt_tokens;
+  ngx_int_t completion_tokens;
+  ngx_int_t total_tokens;
+  ngx_int_t input_tokens;
+  ngx_int_t output_tokens;
+  ngx_uint_t has_prompt;
+  ngx_uint_t has_completion;
+  ngx_uint_t has_total;
+  ngx_uint_t has_input;
+  ngx_uint_t has_output;
+} ngx_ai_usage_t;
+
+/* usage 归一化：input 优先 prompt_tokens，其次 input_tokens。 */
+static ngx_inline ngx_int_t
+ngx_ai_usage_input(ngx_ai_usage_t *u, ngx_int_t *out)
+{
+  if (u->has_prompt) {
+    *out = u->prompt_tokens;
+    return NGX_OK;
+  }
+
+  if (u->has_input) {
+    *out = u->input_tokens;
+    return NGX_OK;
+  }
+
+  return NGX_DECLINED;
+}
+
+/* usage 归一化：output 优先 completion_tokens，其次 output_tokens。 */
+static ngx_inline ngx_int_t
+ngx_ai_usage_output(ngx_ai_usage_t *u, ngx_int_t *out)
+{
+  if (u->has_completion) {
+    *out = u->completion_tokens;
+    return NGX_OK;
+  }
+
+  if (u->has_output) {
+    *out = u->output_tokens;
+    return NGX_OK;
+  }
+
+  return NGX_DECLINED;
+}
+
 /* 单请求上下文：保存选中 provider、状态行解析状态和请求特征。 */
 typedef struct {
   ngx_ai_provider_t *provider; /* 本次请求选中的 provider */
@@ -248,11 +314,23 @@ typedef struct {
   ngx_str_t real;              /* 实际转发给上游的模型名（$ai_upstream_model） */
   size_t max_response;         /* 非流式响应上限；0 = 不限制 */
   size_t upstream_bytes;       /* 已接收的非流式响应字节数（chunked 按解码后计） */
+  size_t request_bytes;        /* 客户端请求体字节数（$ai_request_bytes） */
+  size_t response_bytes;       /* 上游响应体字节数（$ai_response_bytes） */
+  u_char *usage_obj;           /* 抓取中的 usage 对象（含 {}） */
+  size_t usage_obj_len;
+  ngx_ai_usage_t usage;        /* 解析出的 usage 原始字段 */
   ngx_msec_t ttfb;             /* 首块数据耗时 ms（$ai_ttfb），ttfb_set 为 0 时无值 */
   ngx_uint_t outcome;          /* NGX_AI_OUTCOME_*：本次结束的归因 */
   ngx_uint_t head : 1;         /* 是否 HEAD 请求 */
   ngx_uint_t streaming : 1;    /* 是否流式请求（SSE/二进制流） */
   ngx_uint_t ttfb_set : 1;     /* ttfb 是否已经记录 */
+  ngx_uint_t usage_tracking : 1;  /* 本请求是否解析 usage */
+  ngx_uint_t usage_set : 1;    /* usage 是否已解析成功 */
+  ngx_uint_t usage_state : 3;  /* NGX_AI_USAGE_* 抓取状态 */
+  ngx_uint_t usage_match : 3;  /* "usage" 字面量匹配进度 */
+  ngx_uint_t usage_depth;      /* 抓取对象的嵌套深度 */
+  ngx_uint_t usage_in_str : 1; /* 抓取时在字符串内 */
+  ngx_uint_t usage_escape : 1; /* 抓取时上一个字符是反斜杠 */
   ngx_uint_t status_code;      /* 最终返回给客户端的状态码（$ai_status），0 表示无值 */
 } ngx_ai_aggregator_ctx_t;
 
@@ -266,9 +344,55 @@ typedef struct {
   ngx_uint_t has_stream; /* 是否出现 stream */
 } ngx_ai_json_req_t;
 
+/* 统一 JSON 扫描器的事件类型。 */
+#define NGX_AI_JSON_STRING     0
+#define NGX_AI_JSON_NUMBER     1
+#define NGX_AI_JSON_TRUE       2
+#define NGX_AI_JSON_FALSE      3
+#define NGX_AI_JSON_NULL       4
+#define NGX_AI_JSON_OBJECT     5
+#define NGX_AI_JSON_ARRAY      6
+#define NGX_AI_JSON_OBJECT_END 7
+#define NGX_AI_JSON_ARRAY_END  8
+
+/*
+ * 扫描器事件。key 为成员名（数组元素/容器结束时为空）；
+ * depth 为值所在嵌套深度，顶层对象的成员为 1；
+ * str 为 STRING 的原始内容区间（不含引号，指向输入缓冲）；
+ * num/has_num 为整数值（非整数或超出范围时 has_num = 0）。
+ */
+typedef struct {
+  ngx_str_t  key;
+  ngx_str_t  str;
+  ngx_int_t  num;
+  size_t     raw_start; /* 值的原始区间起点（含引号/括号） */
+  size_t     raw_end;   /* 值的原始区间终点（不含） */
+  ngx_uint_t type;
+  ngx_uint_t depth;
+  ngx_uint_t has_num;
+} ngx_ai_json_value_t;
+
+/*
+ * 扫描回调：返回 NGX_OK 继续；NGX_DONE 提前结束（扫描仍算成功）；
+ * NGX_ERROR 中止（调用方拿到 NGX_ERROR）。
+ */
+typedef ngx_int_t (*ngx_ai_json_handler_pt)(void *ctx,
+    ngx_ai_json_value_t *v);
+
+/* 扫描一个完整 JSON 文档；非法文档返回 NGX_ERROR。 */
+ngx_int_t ngx_ai_json_scan(u_char *data, size_t len,
+    ngx_ai_json_handler_pt handler, void *ctx);
+
 /* 解析请求体顶层的 model/stream；JSON 非法返回 NGX_ERROR。 */
 ngx_int_t ngx_ai_json_parse_request(u_char *data, size_t len,
                                     ngx_ai_json_req_t *out);
+
+/*
+ * 解析一个独立的 usage 对象（data 形如 {"prompt_tokens":...}）。
+ * 找到任一 token 字段返回 NGX_OK；对象里没有这些字段返回 NGX_DECLINED。
+ */
+ngx_int_t ngx_ai_json_parse_usage_object(u_char *data, size_t len,
+                                         ngx_ai_usage_t *out);
 
 /*
  * 返回 provider 发现快照的派生状态（NGX_AI_MODELS_*）。
@@ -292,6 +416,8 @@ void ngx_ai_metrics_request(ngx_ai_provider_t *p, ngx_uint_t code,
     ngx_uint_t stream);
 void ngx_ai_metrics_upstream(ngx_ai_provider_t *p, ngx_uint_t code);
 void ngx_ai_metrics_duration(ngx_ai_provider_t *p, ngx_msec_t ms);
+void ngx_ai_metrics_usage(ngx_ai_provider_t *p, ngx_ai_usage_t *u);
+void ngx_ai_metrics_usage_missing(ngx_ai_provider_t *p, ngx_uint_t stream);
 ngx_buf_t *ngx_ai_metrics_render(ngx_http_request_t *r);
 
 /* 本模块的 ngx_module_t 定义，见 module.c。 */
