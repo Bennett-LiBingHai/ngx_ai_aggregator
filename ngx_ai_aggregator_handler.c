@@ -25,6 +25,10 @@ static ngx_int_t ngx_ai_send_buf(ngx_http_request_t *r, ngx_uint_t status,
 static void ngx_ai_finish(ngx_http_request_t *r, ngx_uint_t status,
     const char *body, size_t len);
 
+/* 405 响应，带 Allow 头。 */
+static ngx_int_t ngx_ai_method_not_allowed(ngx_http_request_t *r,
+    const char *allow);
+
 /* 比较 r->uri（或任意 ngx_str_t）是否与字面量 s 完全相等。 */
 static ngx_int_t ngx_ai_uri_eq(ngx_str_t *uri, const char *s);
 
@@ -270,9 +274,7 @@ ngx_ai_aggregator_handler(ngx_http_request_t *r)
         }
 
         if (r->method != NGX_HTTP_GET && r->method != NGX_HTTP_HEAD) {
-            return ngx_ai_send(r, NGX_HTTP_NOT_ALLOWED, &ngx_ai_json_type,
-                               ngx_ai_method_body,
-                               sizeof(ngx_ai_method_body) - 1);
+            return ngx_ai_method_not_allowed(r, "GET, HEAD");
         }
 
         suffix.data = r->uri.data + ngx_ai_admin_prefix.len;
@@ -351,9 +353,7 @@ ngx_ai_start_api(ngx_http_request_t *r, ngx_ai_aggregator_loc_conf_t *alcf)
     /* GET/HEAD /v1/models：从路由表生成 */
     if (ngx_ai_uri_eq(&suffix, "models")) {
         if (r->method != NGX_HTTP_GET && r->method != NGX_HTTP_HEAD) {
-            return ngx_ai_send(r, NGX_HTTP_NOT_ALLOWED, &ngx_ai_json_type,
-                               ngx_ai_method_body,
-                               sizeof(ngx_ai_method_body) - 1);
+            return ngx_ai_method_not_allowed(r, "GET, HEAD");
         }
 
         return ngx_ai_models_response(r, alcf, client);
@@ -364,9 +364,7 @@ ngx_ai_start_api(ngx_http_request_t *r, ngx_ai_aggregator_loc_conf_t *alcf)
         && ngx_strncmp(suffix.data, "models/", sizeof("models/") - 1) == 0)
     {
         if (r->method != NGX_HTTP_GET && r->method != NGX_HTTP_HEAD) {
-            return ngx_ai_send(r, NGX_HTTP_NOT_ALLOWED, &ngx_ai_json_type,
-                               ngx_ai_method_body,
-                               sizeof(ngx_ai_method_body) - 1);
+            return ngx_ai_method_not_allowed(r, "GET, HEAD");
         }
 
         suffix.data += sizeof("models/") - 1;
@@ -382,9 +380,7 @@ ngx_ai_start_api(ngx_http_request_t *r, ngx_ai_aggregator_loc_conf_t *alcf)
     }
 
     if (r->method != NGX_HTTP_POST) {
-        return ngx_ai_send(r, NGX_HTTP_NOT_ALLOWED, &ngx_ai_json_type,
-                           ngx_ai_method_body,
-                           sizeof(ngx_ai_method_body) - 1);
+        return ngx_ai_method_not_allowed(r, "POST");
     }
 
     ctx = ngx_pcalloc(r->pool, sizeof(ngx_ai_aggregator_ctx_t));
@@ -1599,4 +1595,29 @@ ngx_ai_unauthorized(ngx_http_request_t *r)
     return ngx_ai_send(r, NGX_HTTP_UNAUTHORIZED, &ngx_ai_json_type,
                        ngx_ai_unauthorized_body,
                        sizeof(ngx_ai_unauthorized_body) - 1);
+}
+
+
+/*
+ * 405 响应，带 Allow 头；allow 是逗号分隔的方法列表。
+ */
+static ngx_int_t
+ngx_ai_method_not_allowed(ngx_http_request_t *r, const char *allow)
+{
+    ngx_table_elt_t  *h;  /* Allow 头 */
+
+    h = ngx_list_push(&r->headers_out.headers);
+    if (h == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    h->hash = 1;
+    ngx_str_set(&h->key, "Allow");
+    h->value.data = (u_char *) allow;
+    h->value.len = ngx_strlen(allow);
+    h->lowcase_key = (u_char *) "allow";
+    h->next = NULL;
+
+    return ngx_ai_send(r, NGX_HTTP_NOT_ALLOWED, &ngx_ai_json_type,
+                       ngx_ai_method_body, sizeof(ngx_ai_method_body) - 1);
 }

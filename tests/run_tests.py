@@ -1190,11 +1190,12 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(json.loads(raw)["error"]["code"], "not_found")
 
     def test_method_not_allowed(self):
-        status, _, raw = http_request("POST", "/admin/upstreams",
-                                      {"name": "x"})
+        status, headers, raw = http_request("POST", "/admin/upstreams",
+                                            {"name": "x"})
         self.assertEqual(status, 405, raw)
         self.assertEqual(json.loads(raw)["error"]["code"],
                          "method_not_allowed")
+        self.assertEqual(header_value(headers, "Allow"), "GET, HEAD")
 
     def test_head(self):
         status, _, raw = http_request("HEAD", "/admin/upstreams")
@@ -1397,10 +1398,16 @@ class RequestValidationTests(FeatureTest):
         self.assertEqual(mock_requests(), [])
 
     def test_method_not_allowed(self):
-        status, _, raw = http_request("GET", "/ai/v1/chat/completions")
+        status, headers, raw = http_request("GET", "/ai/v1/chat/completions")
         self.assertEqual(status, 405, raw)
         self.assertEqual(json.loads(raw)["error"]["code"],
                          "method_not_allowed")
+        self.assertEqual(header_value(headers, "Allow"), "POST")
+
+    def test_models_method_not_allowed(self):
+        status, headers, raw = http_request("POST", "/ai/v1/models")
+        self.assertEqual(status, 405, raw)
+        self.assertEqual(header_value(headers, "Allow"), "GET, HEAD")
 
     def test_unknown_endpoint(self):
         status, _, raw = http_request(
@@ -1463,10 +1470,11 @@ class ModelsTests(FeatureTest):
         self.assertEqual(json.loads(raw)["error"]["code"], "model_not_found")
 
     def test_model_retrieve_method_not_allowed(self):
-        status, _, raw = http_request("POST", "/ai/v1/models/gpt-4o")
+        status, headers, raw = http_request("POST", "/ai/v1/models/gpt-4o")
         self.assertEqual(status, 405, raw)
         self.assertEqual(json.loads(raw)["error"]["code"],
                          "method_not_allowed")
+        self.assertEqual(header_value(headers, "Allow"), "GET, HEAD")
 
     def test_model_retrieve_head(self):
         status, headers, raw = http_request("HEAD", "/ai/v1/models/gpt-4o")
