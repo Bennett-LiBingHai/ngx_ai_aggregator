@@ -11,6 +11,7 @@ Behaviour knobs (per request headers):
   X-Mock-Mode: sse              force an SSE response
   X-Mock-Mode: chunked          non-SSE JSON, but with Transfer-Encoding: chunked
   X-Mock-Delay: <seconds>       sleep before responding
+  X-Mock-Padding: <bytes>       pad the JSON response body with N bytes
   X-Mock-First-Delay: <sec>     sleep before the first SSE chunk
   X-Mock-Chunk-Delay: <sec>     sleep between SSE chunks
 
@@ -176,8 +177,8 @@ class MockHandler(BaseHTTPRequestHandler):
         self.wfile.write(("%X\r\n" % len(data)).encode() + data + b"\r\n")
         self.wfile.flush()
 
-    def _completion(self, model, raw_body):
-        return {
+    def _completion(self, model, raw_body, padding=0):
+        obj = {
             "id": "chatcmpl-mock",
             "object": "chat.completion",
             "created": int(time.time()),
@@ -198,6 +199,11 @@ class MockHandler(BaseHTTPRequestHandler):
                 "body": raw_body.decode("utf-8", "replace"),
             },
         }
+
+        if padding > 0:
+            obj["padding"] = "x" * padding
+
+        return obj
 
     def _send_sse(self, model, req, first_delay, chunk_delay):
         self.send_response(200)
@@ -375,10 +381,15 @@ class MockHandler(BaseHTTPRequestHandler):
         mode = (self.headers.get("X-Mock-Mode") or "").lower()
         stream = bool(req.get("stream")) or mode == "sse"
 
+        try:
+            padding = int(self.headers.get("X-Mock-Padding") or 0)
+        except ValueError:
+            padding = 0
+
         if mode == "chunked":
             self._send_json_chunked(
                 200,
-                self._completion(model, body),
+                self._completion(model, body, padding),
                 _as_float(self.headers.get("X-Mock-Chunk-Delay")),
             )
             return
@@ -392,7 +403,7 @@ class MockHandler(BaseHTTPRequestHandler):
             )
             return
 
-        self._send_json(200, self._completion(model, body))
+        self._send_json(200, self._completion(model, body, padding))
 
 
 def start_mock(host="127.0.0.1", port=0, default_mode=None):

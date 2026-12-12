@@ -731,6 +731,24 @@ ngx_ai_upstream_process_header(ngx_http_request_t *r)
                 u->headers_in.content_length_n = -1;
             }
 
+            /*
+             * 非流式响应：已知 Content-Length 超限直接按 502 处理。
+             * chunked / connection-close 没有长度，在缓冲过滤器里累计拦截。
+             */
+            if (!ctx->streaming && ctx->max_response > 0
+                && u->headers_in.content_length_n > 0
+                && (ngx_uint_t) u->headers_in.content_length_n
+                   > ctx->max_response)
+            {
+                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                              "ai_aggregator: upstream response length %O "
+                              "exceeds ai_upstream_max_response %uz",
+                              u->headers_in.content_length_n,
+                              ctx->max_response);
+                ctx->outcome = NGX_AI_OUTCOME_LOCAL;
+                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+            }
+
             /* 无 body 的响应可以保持连接 */
             if (u->headers_in.status_n == NGX_HTTP_NO_CONTENT
                 || u->headers_in.status_n == NGX_HTTP_NOT_MODIFIED
@@ -844,9 +862,11 @@ ngx_ai_upstream_input_filter_init(void *data)
 static ngx_int_t
 ngx_ai_upstream_copy_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
 {
-    ngx_buf_t           *b;   /* 输出 buf */
-    ngx_chain_t         *cl;  /* 输出 chain 节点 */
-    ngx_http_request_t  *r;   /* 请求，用于更新 keepalive */
+    ngx_buf_t                *b;   /* 输出 buf */
+    ngx_chain_t              *cl;  /* 输出 chain 节点 */
+    ngx_http_request_t       *r;   /* 请求，用于更新 keepalive */
+    ngx_ai_aggregator_ctx_t  *ctx; /* 请求上下文，累计响应字节 */
+    size_t                    len; /* 本块数据长度 */
 
     if (buf->pos == buf->last) {
         return NGX_OK;
@@ -866,6 +886,26 @@ ngx_ai_upstream_copy_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
         p->upstream_done = 1;
 
         return NGX_OK;
+    }
+
+    /* ai_upstream_max_response：非流式响应累计上限，超过中止 */
+    len = buf->last - buf->pos;
+
+    ctx = ngx_http_get_module_ctx((ngx_http_request_t *) p->input_ctx,
+                                  ngx_ai_aggregator_module);
+
+    if (ctx != NULL && ctx->max_response > 0
+        && ctx->upstream_bytes + len > ctx->max_response)
+    {
+        ngx_log_error(NGX_LOG_WARN, p->log, 0,
+                      "ai_aggregator: upstream response exceeds "
+                      "ai_upstream_max_response %uz", ctx->max_response);
+        ctx->outcome = NGX_AI_OUTCOME_LOCAL;
+        return NGX_ERROR;
+    }
+
+    if (ctx != NULL) {
+        ctx->upstream_bytes += len;
     }
 
     cl = ngx_chain_get_free_buf(p->pool, &p->free);
@@ -931,6 +971,8 @@ ngx_ai_upstream_chunked_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
     ngx_chain_t              *cl;        /* 输出 chain 节点 */
     ngx_http_request_t       *r;         /* 当前请求 */
     ngx_ai_aggregator_ctx_t  *ctx;       /* 请求上下文，保存 chunked 状态 */
+    size_t                    avail;     /* 本 buf 可用字节 */
+    size_t                    take;      /* 本块计入上限的字节 */
 
     if (buf->pos == buf->last) {
         return NGX_OK;
@@ -967,6 +1009,23 @@ ngx_ai_upstream_chunked_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
 
         if (rc == NGX_OK) {
             /* 解析出一个完整 chunk */
+            avail = buf->last - buf->pos;
+            take = (avail < (size_t) ctx->chunked.size)
+                   ? avail : (size_t) ctx->chunked.size;
+
+            if (ctx->max_response > 0
+                && ctx->upstream_bytes + take > ctx->max_response)
+            {
+                ngx_log_error(NGX_LOG_WARN, p->log, 0,
+                              "ai_aggregator: upstream response exceeds "
+                              "ai_upstream_max_response %uz",
+                              ctx->max_response);
+                ctx->outcome = NGX_AI_OUTCOME_LOCAL;
+                return NGX_ERROR;
+            }
+
+            ctx->upstream_bytes += take;
+
             cl = ngx_chain_get_free_buf(p->pool, &p->free);
             if (cl == NULL) {
                 return NGX_ERROR;
@@ -1302,8 +1361,16 @@ ngx_ai_upstream_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
         return;
     }
 
-    /* 指标：最终状态码、上游请求数、耗时 */
-    if (status > 0) {
+    /*
+     * 最终返回给客户端的状态码：响应头还没发出时 core 会用 rc 终结请求，
+     * 以 rc 为准；已经发出时客户端看到的就是上游状态。
+     */
+    if (!r->header_sent
+        && rc >= NGX_HTTP_SPECIAL_RESPONSE && rc < 600)
+    {
+        code = (ngx_uint_t) rc;
+
+    } else if (status > 0) {
         code = (ngx_uint_t) status;
 
     } else if (rc >= 100 && rc < 600) {
@@ -1321,6 +1388,11 @@ ngx_ai_upstream_finalize_request(ngx_http_request_t *r, ngx_int_t rc)
     if (u != NULL && u->state != NULL && u->state->response_time > 0) {
         ngx_ai_metrics_duration(ctx->provider,
                                 (ngx_msec_t) u->state->response_time);
+    }
+
+    /* 模块按策略主动终止：只记账，不改变 provider 的摘除状态 */
+    if (ctx->outcome == NGX_AI_OUTCOME_LOCAL) {
+        return;
     }
 
     /* 上游明确返回 502/503/504 视为失败 */

@@ -342,6 +342,7 @@ http {{
 
     ai_key_file             {WORKDIR}/ai_keys.conf;
     ai_request_max_json     8m;
+    ai_upstream_max_response 4k;
     ai_upstream_max_fails   2;
     ai_upstream_fail_timeout 10s;
 
@@ -1199,6 +1200,38 @@ class AdminTests(unittest.TestCase):
         status, _, raw = http_request("HEAD", "/admin/upstreams")
         self.assertEqual(status, 200)
         self.assertEqual(raw, b"")
+
+
+class MaxResponseTests(FeatureTest):
+    """ai_upstream_max_response：非流式响应上限。"""
+    feature = "upstream"
+
+    def setUp(self):
+        super().setUp()
+        reset_mock()
+
+    def test_under_limit_ok(self):
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"X-Mock-Padding": "128"})
+        self.assertEqual(status, 200, raw)
+
+    def test_content_length_over_limit_is_502(self):
+        status, _, raw = http_request(
+            "POST", "/ai/v1/chat/completions",
+            {"model": "gpt-4o", "messages": []},
+            headers={"X-Mock-Padding": "16384"})
+        self.assertEqual(status, 502, raw)
+
+    def test_chunked_over_limit_aborts(self):
+        # 没有 Content-Length，响应头已下发，只能中止连接
+        with self.assertRaises((http.client.HTTPException, OSError)):
+            http_request(
+                "POST", "/ai/v1/chat/completions",
+                {"model": "gpt-4o", "messages": []},
+                headers={"X-Mock-Mode": "chunked",
+                         "X-Mock-Padding": "16384"})
 
 
 class UpstreamTests(FeatureTest):

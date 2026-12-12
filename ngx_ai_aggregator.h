@@ -228,6 +228,16 @@ typedef struct {
   ngx_array_t *routes;   /* ngx_ai_route_t[]：静态 alias 路由表 */
 } ngx_ai_aggregator_loc_conf_t;
 
+/*
+ * finalize 时的归因：决定是否用本次结果更新 provider 健康状态。
+ *
+ * 上游行为导致的失败（连接/超时/5xx/流中断）→ UPSTREAM，按既有规则计数；
+ * 模块按策略主动终止（响应超限、后续可能加入的限流等）→ LOCAL，只记账、
+ * 不改变摘除状态。新增“模块直接失败”的场景只需要设置这一个字段。
+ */
+#define NGX_AI_OUTCOME_UPSTREAM 0
+#define NGX_AI_OUTCOME_LOCAL    1
+
 /* 单请求上下文：保存选中 provider、状态行解析状态和请求特征。 */
 typedef struct {
   ngx_ai_provider_t *provider; /* 本次请求选中的 provider */
@@ -236,7 +246,10 @@ typedef struct {
   ngx_http_chunked_t chunked;  /* 非缓冲 chunked 解析状态 */
   ngx_str_t alias;             /* 客户端请求的模型别名（$ai_model） */
   ngx_str_t real;              /* 实际转发给上游的模型名（$ai_upstream_model） */
+  size_t max_response;         /* 非流式响应上限；0 = 不限制 */
+  size_t upstream_bytes;       /* 已接收的非流式响应字节数（chunked 按解码后计） */
   ngx_msec_t ttfb;             /* 首块数据耗时 ms（$ai_ttfb），ttfb_set 为 0 时无值 */
+  ngx_uint_t outcome;          /* NGX_AI_OUTCOME_*：本次结束的归因 */
   ngx_uint_t head : 1;         /* 是否 HEAD 请求 */
   ngx_uint_t streaming : 1;    /* 是否流式请求（SSE/二进制流） */
   ngx_uint_t ttfb_set : 1;     /* ttfb 是否已经记录 */

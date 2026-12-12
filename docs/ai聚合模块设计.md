@@ -124,6 +124,7 @@
 
 - 计数：连接失败、DNS 失败、502/503/504、读超时。
 - 不计数：其他 4xx、429（429 原样透传，可能导致上游持续限流，但不摘除）。
+- 模块按策略主动终止的请求（如响应超过 `ai_upstream_max_response`）**不归咎上游**：照常记指标/日志，但不改变失败计数和摘除状态。
 - 连续失败达到 `ai_upstream_max_fails`（默认 2）→ 摘除 `ai_upstream_fail_timeout`（默认 10s）；到期后放一个试探请求，成功恢复。
 - 失败计数和摘除截止时间放在**共享区**里，用原子操作读写；所有 worker 看到同一份状态，不需要选路锁。
 
@@ -165,7 +166,7 @@
 | `ai_upstream_read_timeout` | 300s | v1 | 上游相邻数据块空闲超时（流式同样适用） |
 | `ai_upstream_max_fails` | 2 | v1 | 连续失败多少次摘除 provider |
 | `ai_upstream_fail_timeout` | 10s | v1 | 摘除时长；到期后试探恢复 |
-| `ai_upstream_max_response` | 64m | v1 | 上游非流式响应上限，超过 → 502 |
+| `ai_upstream_max_response` | 64m | v1 | 上游非流式响应上限。已知 `Content-Length` 超限直接返回 502；chunked/connection-close 没有长度，在传输中累计超限后中止上游连接（响应头可能已下发，客户端看到截断） |
 | `ai_request_max_json` | 8m | v1 | 模块愿意解析的请求体上限；实际还须通过 core 的 `client_max_body_size`（默认 1m），见 §九 |
 | `ai_usage_tracking on\|off` | off | v1 | 是否解析响应 usage（有 CPU 成本） |
 | `ai_models_cache_zone <name> [size]` | size=1m | v1.5 | 模型自动发现的共享内存空间，auto 发现必配；省略 size 用默认 1m，显式值不得小于按 provider 数计算的元数据下限 |
@@ -327,7 +328,7 @@ ai_client_key_file /etc/nginx/ai_clients.conf;
 | `client_body_timeout` / `client_header_timeout` / `send_timeout` | nginx 默认 | 客户端侧，模块不覆盖 |
 | `ai_upstream_max_fails` / `ai_upstream_fail_timeout` | 2 / 10s | 共享摘除状态，跨 worker 一致 |
 | `u->buffering` | 流式/二进制关，其余开 | 模块按端点自动决定 |
-| `ai_upstream_max_response` | 64m | 非流式响应上限 |
+| `ai_upstream_max_response` | 64m | 非流式响应上限（已知长度→502；未知长度→中止） |
 | `worker_shutdown_timeout` | 运维值 | 流式请求可能很长，reload/退出时要能 drain |
 
 ---

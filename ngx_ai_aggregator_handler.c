@@ -394,6 +394,7 @@ ngx_ai_start_api(ngx_http_request_t *r, ngx_ai_aggregator_loc_conf_t *alcf)
 
     ctx->head = (r->method == NGX_HTTP_HEAD);
     ctx->client = client;
+    ctx->max_response = amcf->max_response;
 
     /* audio/speech 的响应是二进制流，按流式处理 */
     if (suffix.len == sizeof("audio/speech") - 1
