@@ -25,6 +25,10 @@ static ngx_int_t ngx_ai_send_buf(ngx_http_request_t *r, ngx_uint_t status,
 static void ngx_ai_finish(ngx_http_request_t *r, ngx_uint_t status,
     const char *body, size_t len);
 
+/* 全部候选被摘除的 503；retry_ms > 0 时带 Retry-After。 */
+static void ngx_ai_finish_unavailable(ngx_http_request_t *r,
+    ngx_msec_t retry_ms);
+
 /* 405 响应，带 Allow 头。 */
 static ngx_int_t ngx_ai_method_not_allowed(ngx_http_request_t *r,
     const char *allow);
@@ -66,7 +70,10 @@ static ngx_int_t ngx_ai_read_body(ngx_http_request_t *r, ngx_str_t *body,
 static ngx_ai_provider_t *ngx_ai_select_route(
     ngx_ai_aggregator_loc_conf_t *alcf, ngx_str_t *model,
     ngx_ai_client_t *client, ngx_str_t *real, ngx_uint_t *found,
-    ngx_uint_t *permitted);
+    ngx_uint_t *permitted, ngx_msec_t *retry_after);
+
+/* 记录候选 provider 的最短剩余摘除时长（ms）。 */
+static void ngx_ai_retry_track(ngx_ai_provider_t *p, ngx_msec_t *best);
 
 /* 判断某个 provider 是否已有该 alias 的静态路由（避免和发现结果重复加权）。 */
 static ngx_int_t ngx_ai_static_has_provider(
@@ -430,6 +437,7 @@ ngx_ai_body_ready(ngx_http_request_t *r)
     ngx_int_t                       rc;       /* 读 body 的返回值 */
     ngx_uint_t                      found;    /* alias 是否存在（用于 404/503） */
     ngx_uint_t                      permitted;/* 是否有客户端可用候选 */
+    ngx_msec_t                      retry_after; /* 最短剩余摘除时长，用于 503 */
 
     ctx = ngx_http_get_module_ctx(r, ngx_ai_aggregator_module);
     alcf = ngx_http_get_module_loc_conf(r, ngx_ai_aggregator_module);
@@ -485,7 +493,7 @@ ngx_ai_body_ready(ngx_http_request_t *r)
 
     //查找模型路由：alias 不存在 404；无权使用 403；全部候选被摘除 503
     provider = ngx_ai_select_route(alcf, &jreq.model, ctx->client, &real,
-                                   &found, &permitted);
+                                   &found, &permitted, &retry_after);
 
     if (provider == NULL) {
         if (!found) {
@@ -497,9 +505,7 @@ ngx_ai_body_ready(ngx_http_request_t *r)
                           sizeof(ngx_ai_forbidden_body) - 1);
 
         } else {
-            ngx_ai_finish(r, NGX_HTTP_SERVICE_UNAVAILABLE,
-                          ngx_ai_unavailable_body,
-                          sizeof(ngx_ai_unavailable_body) - 1);
+            ngx_ai_finish_unavailable(r, retry_after);
         }
 
         return;
@@ -928,7 +934,7 @@ ngx_ai_read_body(ngx_http_request_t *r, ngx_str_t *body, size_t max)
 static ngx_ai_provider_t *
 ngx_ai_select_route(ngx_ai_aggregator_loc_conf_t *alcf, ngx_str_t *model,
     ngx_ai_client_t *client, ngx_str_t *real, ngx_uint_t *found,
-    ngx_uint_t *permitted)
+    ngx_uint_t *permitted, ngx_msec_t *retry_after)
 {
     ngx_ai_route_t     *routes;     /* 静态路由数组 */
     ngx_ai_provider_t **providers;  /* 引用的 provider 数组 */
@@ -939,6 +945,7 @@ ngx_ai_select_route(ngx_ai_aggregator_loc_conf_t *alcf, ngx_str_t *model,
 
     *found = 0;
     *permitted = 0;
+    *retry_after = 0;
     total = 0;
 
     /* 第一遍：静态候选 */
@@ -962,6 +969,7 @@ ngx_ai_select_route(ngx_ai_aggregator_loc_conf_t *alcf, ngx_str_t *model,
             *permitted = 1;
 
             if (!ngx_ai_provider_available(routes[i].provider)) {
+                ngx_ai_retry_track(routes[i].provider, retry_after);
                 continue;
             }
 
@@ -992,6 +1000,7 @@ ngx_ai_select_route(ngx_ai_aggregator_loc_conf_t *alcf, ngx_str_t *model,
             *permitted = 1;
 
             if (!ngx_ai_provider_available(p)) {// 被摘除
+                ngx_ai_retry_track(p, retry_after);
                 continue;
             }
 
@@ -1620,4 +1629,72 @@ ngx_ai_method_not_allowed(ngx_http_request_t *r, const char *allow)
 
     return ngx_ai_send(r, NGX_HTTP_NOT_ALLOWED, &ngx_ai_json_type,
                        ngx_ai_method_body, sizeof(ngx_ai_method_body) - 1);
+}
+
+
+/*
+ * 记录候选 provider 的最短剩余摘除时长（ms），用于 503 的 Retry-After。
+ */
+static void
+ngx_ai_retry_track(ngx_ai_provider_t *p, ngx_msec_t *best)
+{
+    ngx_msec_t  now;        /* 当前单调时间 */
+    ngx_msec_t  until;      /* 摘除截止时间 */
+    ngx_msec_t  remaining;  /* 剩余时长 */
+
+    if (p->eject == NULL) {
+        return;
+    }
+
+    now = ngx_current_msec;
+    until = (ngx_msec_t) p->eject->until;
+
+    if (until <= now) {
+        return;
+    }
+
+    remaining = until - now;
+
+    if (*best == 0 || remaining < *best) {
+        *best = remaining;
+    }
+}
+
+
+/*
+ * 全部候选被摘除时的 503 JSON。
+ * retry_ms > 0 时带 Retry-After（秒，向上取整，至少 1）。
+ */
+static void
+ngx_ai_finish_unavailable(ngx_http_request_t *r, ngx_msec_t retry_ms)
+{
+    ngx_table_elt_t  *h;    /* Retry-After 头 */
+    ngx_uint_t        sec;  /* 秒数 */
+    u_char           *p;    /* 数值缓冲区 */
+
+    if (retry_ms > 0) {
+        sec = (ngx_uint_t) ((retry_ms + 999) / 1000);
+
+        if (sec == 0) {
+            sec = 1;
+        }
+
+        p = ngx_pnalloc(r->pool, NGX_INT_T_LEN);
+
+        if (p != NULL) {
+            h = ngx_list_push(&r->headers_out.headers);
+
+            if (h != NULL) {
+                h->hash = 1;
+                ngx_str_set(&h->key, "Retry-After");
+                h->value.data = p;
+                h->value.len = ngx_sprintf(p, "%ui", sec) - p;
+                h->lowcase_key = (u_char *) "retry-after";
+                h->next = NULL;
+            }
+        }
+    }
+
+    ngx_ai_finish(r, NGX_HTTP_SERVICE_UNAVAILABLE, ngx_ai_unavailable_body,
+                  sizeof(ngx_ai_unavailable_body) - 1);
 }

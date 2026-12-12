@@ -115,7 +115,7 @@
 2. 候选集 = 当前 location 的 `ai_aggregator_upstreams` 中**声明了该别名**的 provider，每个候选带 `(provider, real_model)`。
 3. 候选集为空 → **404 `model_not_found`**。
 4. 在候选集内按 `weight` 做**无状态加权随机抽样**（权重是配置期静态值，所有 worker 共用；每次请求独立抽样），跳过处于摘除期的 provider。
-5. 全部候选都在摘除期 → **503 `upstream_unavailable`**，带 `Retry-After`。
+5. 全部候选都在摘除期 → **503 `upstream_unavailable`**，带 `Retry-After`（取候选中最短的剩余摘除时间，秒，向上取整）。
 6. 同一别名出现在**不同 `format`** 的 provider 上 → 配置期 EMERG（响应形态不一致）。
 
 `weight` 取值 `1..10000`，默认 100。权重只在"同一别名的候选集内部"有意义，跨别名的权重互不影响。

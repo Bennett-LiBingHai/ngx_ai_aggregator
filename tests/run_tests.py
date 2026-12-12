@@ -431,6 +431,13 @@ http {{
             client_max_body_size    8m;
         }}
 
+        location /dead/ {{
+            ai_aggregator           on;
+            ai_aggregator_prefix    /dead/v1/;
+            ai_aggregator_upstreams bad_mock;
+            client_max_body_size    8m;
+        }}
+
         location /chunked/ {{
             ai_aggregator           on;
             ai_aggregator_prefix    /chunked/v1/;
@@ -1537,6 +1544,22 @@ class EjectionTests(FeatureTest):
             "GET", "/healthz", headers={"Host": "eject.test"})
         self.assertEqual(status, 503, raw)
         self.assertFalse(json.loads(raw)["ready"])
+
+    def test_all_ejected_503_retry_after(self):
+        # bad_mock 是唯一候选；连续失败 2 次后摘除，之后的请求由模块直接 503
+        for _ in range(6):
+            status, headers, raw = http_request(
+                "POST", "/dead/v1/chat/completions",
+                {"model": "gpt-4o", "messages": []},
+            )
+
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"],
+                         "upstream_unavailable")
+
+        retry = header_value(headers, "Retry-After")
+        self.assertIsNotNone(retry, headers)
+        self.assertGreaterEqual(int(retry), 1)
 
 
 class MetricsTests(FeatureTest):
